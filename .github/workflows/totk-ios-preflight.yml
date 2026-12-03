@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: totk-ios-preflight-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   ios-toolchain:
     runs-on: macos-26
@@ -53,6 +57,9 @@ jobs:
           xcrun --sdk iphoneos clang -target arm64-apple-ios26.0 \
             -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -fobjc-arc \
             -DTOTK_GAME_V143=1 -c "$source/picture_settings.m" -o "$scratch/picture_settings.o"
+          xcrun --sdk iphoneos clang -target arm64-apple-ios26.0 \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -fobjc-arc \
+            -I games/totk/runtime -c "$source/phone_haptics.m" -o "$scratch/phone_haptics.o"
           xcrun --sdk macosx clang -std=c11 -Wall -Wextra -I"$source" \
             "$source/picture_profile.c" tests/test_picture_profile.c -o "$scratch/picture-profile-test"
           "$scratch/picture-profile-test"
