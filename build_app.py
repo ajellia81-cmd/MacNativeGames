@@ -1082,7 +1082,7 @@ def step_data(tree, game, keys, logs, *, firmware=None, shared_fonts=None, mod=N
 
 def build_hactool(tree, logs):
     placed = tree.parent / 'src/hactool-prebuilt/hactool'
-    if prebuilt.place(REPO, 'hactool', placed):   # the release's, from the same pinned commit and hooks (tools/prebuilt.py)
+    if sys.platform == 'darwin' and prebuilt.place(REPO, 'hactool', placed):   # the release ships a macOS executable
         return placed
     prebuilt.compiler_needed('hactool')
     source = tree.parent / 'src/hactool'
@@ -1100,34 +1100,62 @@ def build_hactool(tree, logs):
     # Expose only the bounded Program NCA inside the original XCI/NSP as a
     # seekable FILE. This avoids a second 17 GB base copy during BKTR merging.
     text = main.read_text()
-    if '#define _DARWIN_C_SOURCE 1' not in text:
-        text = '#define _DARWIN_C_SOURCE 1\n' + text
+    feature_macros = """#if defined(__linux__)
+#define _GNU_SOURCE 1
+#define _FILE_OFFSET_BITS 64
+#elif defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#endif
+"""
+    if not text.startswith(feature_macros):
+        text = text.removeprefix('#define _DARWIN_C_SOURCE 1\n')
+        text = feature_macros + text
         main.write_text(text)
     hook = 'static FILE *mng_open_base(const char *path)'
     if hook not in text:
         helper = r'''
+#include <limits.h>
+
 typedef struct { FILE *file; off_t start, size, position; } mng_base_range;
-static int mng_base_read(void *cookie, char *buffer, int count) {
+static ssize_t mng_base_read_range(void *cookie, char *buffer, size_t count) {
     mng_base_range *range = cookie;
     off_t left = range->size - range->position;
-    if (left < count) count = (int)left;
+    if ((uintmax_t)left < count) count = (size_t)left;
+    if (count > SSIZE_MAX) count = SSIZE_MAX;
     if (!count) return 0;
     if (fseeko(range->file, range->start + range->position, SEEK_SET)) return -1;
-    int got = (int)fread(buffer, 1, count, range->file);
+    size_t got = fread(buffer, 1, count, range->file);
     if (!got && ferror(range->file)) return -1;
     range->position += got;
-    return got;
+    return (ssize_t)got;
 }
-static fpos_t mng_base_seek(void *cookie, fpos_t offset, int whence) {
+static off_t mng_base_seek_range(void *cookie, off_t offset, int whence) {
     mng_base_range *range = cookie;
     off_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? range->position : whence == SEEK_END ? range->size : -1;
-    if (base < 0 || offset < -base || offset > range->size - base) return (fpos_t)-1;
-    return (fpos_t)(range->position = base + offset);
+    if (base < 0 || offset < -base || offset > range->size - base) return -1;
+    return range->position = base + offset;
 }
 static int mng_base_close(void *cookie) {
     mng_base_range *range = cookie;
     int result = fclose(range->file); free(range); return result;
 }
+#if defined(__APPLE__)
+static int mng_base_read(void *cookie, char *buffer, int count) {
+    return (int)mng_base_read_range(cookie, buffer, (size_t)count);
+}
+static fpos_t mng_base_seek(void *cookie, fpos_t offset, int whence) {
+    return (fpos_t)mng_base_seek_range(cookie, (off_t)offset, whence);
+}
+#elif defined(__linux__)
+static int mng_base_seek(void *cookie, off64_t *offset, int whence) {
+    off_t result = mng_base_seek_range(cookie, (off_t)*offset, whence);
+    if (result < 0) return -1;
+    *offset = result;
+    return 0;
+}
+#else
+#error "The bounded hactool reader requires macOS or Linux"
+#endif
 static FILE *mng_open_base(const char *path) {
     const char *start = getenv("MNG_BASE_RANGE_OFFSET"), *size = getenv("MNG_BASE_RANGE_SIZE");
     if (!start && !size) return fopen(path, "rb");
@@ -1140,7 +1168,14 @@ static FILE *mng_open_base(const char *path) {
     range->file = fopen(path, "rb"); range->start = (off_t)a; range->size = (off_t)n;
     if (!range->file) { free(range); return NULL; }
     if (fseeko(range->file, 0, SEEK_END) || ftello(range->file) < (off_t)(a + n)) { mng_base_close(range); return NULL; }
+#if defined(__APPLE__)
     FILE *view = funopen(range, mng_base_read, NULL, mng_base_seek, mng_base_close);
+#else
+    const cookie_io_functions_t callbacks = {
+        .read = mng_base_read_range, .seek = mng_base_seek, .close = mng_base_close,
+    };
+    FILE *view = fopencookie(range, "r", callbacks);
+#endif
     if (!view) mng_base_close(range);
     return view;
 }
@@ -1180,7 +1215,7 @@ static FILE *mng_open_base(const char *path) {
     config = source/'config.mk'
     if not config.exists():
         shutil.copy2(source/'config.mk.template', config)
-    run(['make', '-j2', 'CC=clang'], logs/'hactool-build.log', cwd=source)
+    run(['make', '-j2', 'CC=clang' if sys.platform == 'darwin' else 'CC=cc'], logs/'hactool-build.log', cwd=source)
     return source/'hactool'
 
 
