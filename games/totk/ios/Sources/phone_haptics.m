@@ -78,7 +78,12 @@ static float sharpness_of(const float v[4]) {
 static void stop_all(void) {   /* queue */
     if (player) [player stopAtTime:CHHapticTimeImmediate error:nil];
     player = nil; playing = NO; sentIntensity = -1;
-    if (engine) { [engine stopWithCompletionHandler:nil]; engine = nil; }
+    if (engine) {
+        engine.resetHandler = nil;
+        engine.stoppedHandler = nil;
+        [engine stopWithCompletionHandler:nil];
+        engine = nil;
+    }
 }
 static void forget_engine(void) {   /* queue: the engine stopped or was reset; build it again on the next value */
     player = nil; playing = NO; sentIntensity = -1; engine = nil;
@@ -101,8 +106,14 @@ static BOOL ensure_engine(void) {   /* queue */
     CHHapticEngine *e = [[CHHapticEngine alloc] initAndReturnError:&err];
     if (!e) { failed("creating the haptic engine", err); return NO; }
     e.playsHapticsOnly = YES;   /* never touch the game's audio session */
-    e.resetHandler = ^{ dispatch_async(queue, ^{ forget_engine(); }); };
-    e.stoppedHandler = ^(CHHapticEngineStoppedReason reason) { (void)reason; dispatch_async(queue, ^{ forget_engine(); }); };
+    __weak CHHapticEngine *weakEngine = e;
+    e.resetHandler = ^{
+        dispatch_async(queue, ^{ if (engine && engine == weakEngine) forget_engine(); });
+    };
+    e.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+        (void)reason;
+        dispatch_async(queue, ^{ if (engine && engine == weakEngine) forget_engine(); });
+    };
     if (![e startAndReturnError:&err]) { failed("starting the haptic engine", err); return NO; }
     engine = e;
     if (!pattern) {
