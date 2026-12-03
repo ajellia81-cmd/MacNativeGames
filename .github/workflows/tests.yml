@@ -2,6 +2,7 @@ name: Source regressions
 
 on:
   push:
+    branches-ignore: [totk-public-route-fixture]
   pull_request:
   workflow_dispatch:
 

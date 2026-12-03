@@ -1,0 +1,19 @@
+name: TOTK public runner route fixture
+on:
+  push:
+    branches: [totk-public-route-fixture]
+    paths: ['.github/workflows/totk-public-route-fixture.yml', 'tests/totk_public_route_fixture.py']
+permissions:
+  contents: read
+jobs:
+  boundary:
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Exercise fake input and output boundaries
+        run: |
+          test "$(uname -m)" = arm64
+          python3 tests/totk_public_route_fixture.py
