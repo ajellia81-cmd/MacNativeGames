@@ -31,6 +31,98 @@ class Discard(unittest.TestCase):
             build_ipa.discard(Path(d)/'none')
 
 
+class RomfsStaging(unittest.TestCase):
+    def test_documents_mode_never_copies_image_or_parts(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root/'romfs'
+            source.mkdir()
+            (source/'romfs.bin').write_bytes(b'synthetic image')
+            (source/'romfs.bin.000').write_bytes(b'synthetic part')
+            (source/'index.json').write_bytes(b'{}')
+            (source/'runtime-index.bin').write_bytes(b'synthetic index')
+            dest = root/'Payload/TOTK.app/GameData/romfs'
+            clone = build_ipa.clone
+            with patch.object(build_ipa, 'clone', wraps=clone) as copy:
+                build_ipa.stage_romfs(source, dest, True)
+            self.assertEqual({call.args[0].name for call in copy.call_args_list},
+                             {'index.json', 'runtime-index.bin'})
+            self.assertEqual({p.name for p in dest.iterdir()}, {'index.json', 'runtime-index.bin'})
+
+            # Also consume a handoff containing metadata only, with no stale payload.
+            (source/'romfs.bin').unlink()
+            (source/'romfs.bin.000').unlink()
+            (dest/'romfs.bin').write_bytes(b'stale')
+            build_ipa.stage_romfs(source, dest, True)
+            self.assertFalse((dest/'romfs.bin').exists())
+            self.assertEqual((dest/'runtime-index.bin').read_bytes(), b'synthetic index')
+
+    def test_large_sparse_image_is_never_sent_to_the_copy_backend(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root/'romfs'
+            source.mkdir()
+            image = source/'romfs.bin'
+            with image.open('wb') as stream:
+                stream.truncate(17_052_625_232)
+            (source/'runtime-index.bin').write_bytes(b'index')
+            (source/'metadata').mkdir()
+            (source/'metadata/extra.txt').write_text('preserved')
+            dest = root/'Payload/TOTK.app/GameData/romfs'
+            copy_file = build_ipa.clone
+
+            def checked_copy(path, target):
+                self.assertNotEqual(path, image)
+                copy_file(path, target)
+
+            with patch.object(build_ipa, 'clone', side_effect=checked_copy):
+                build_ipa.stage_romfs(source, dest, True)
+            self.assertEqual(image.stat().st_size, 17_052_625_232)
+            self.assertEqual((dest/'metadata/extra.txt').read_text(), 'preserved')
+
+    def test_missing_source_preserves_existing_destination(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            dest = root/'dest'
+            dest.mkdir()
+            (dest/'runtime-index.bin').write_bytes(b'old index')
+            with self.assertRaises(FileNotFoundError):
+                build_ipa.stage_romfs(root/'missing', dest, True)
+            self.assertEqual((dest/'runtime-index.bin').read_bytes(), b'old index')
+
+    def test_documents_payload_zip_keeps_index_but_no_images(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root/'romfs'
+            source.mkdir()
+            for name in ('romfs.bin', 'romfs.bin.000', 'romfs.bin.partial', 'runtime-index.bin'):
+                (source/name).write_bytes(name.encode())
+            payload = root/'Payload'
+            dest = payload/'TOTK.app/GameData/romfs'
+            build_ipa.stage_romfs(source, dest, True)
+            with zipfile.ZipFile(root/'synthetic.ipa', 'w') as archive:
+                for item in payload.rglob('*'):
+                    if item.is_file():
+                        archive.write(item, item.relative_to(root))
+                self.assertEqual(archive.namelist(), ['Payload/TOTK.app/GameData/romfs/runtime-index.bin'])
+
+    def test_bundled_mode_retains_the_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root/'romfs'
+            source.mkdir()
+            (source/'romfs.bin').write_bytes(b'synthetic image')
+            dest = root/'Payload/TOTK.app/GameData/romfs'
+            build_ipa.stage_romfs(source, dest, False)
+            self.assertEqual((dest/'romfs.bin').read_bytes(), b'synthetic image')
+
+
 class SeedBeside(unittest.TestCase):
     """--ios-game-data documents leaves the startup shaders beside the output; the README installs the .ipa, and the
     seed was pushed only for an .app folder, so the game said 'No shaders' after a successful install."""

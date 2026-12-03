@@ -63,6 +63,10 @@ jobs:
           xcrun --sdk macosx clang -std=c11 -Wall -Wextra -I"$source" \
             "$source/picture_profile.c" tests/test_picture_profile.c -o "$scratch/picture-profile-test"
           "$scratch/picture-profile-test"
+      - name: Run RomFS packaging regressions
+        run: python3 -m unittest discover -s tests -p test_ios_packaging.py -k RomfsStaging -v
+      - name: Link and package a synthetic iPhoneOS app
+        run: bash .github/scripts/totk-ios-package-smoke.sh
       - name: Verify the pinned 1.4.3 metadata
         run: |
           python3 - <<'PY'

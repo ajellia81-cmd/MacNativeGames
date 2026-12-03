@@ -134,6 +134,26 @@ def copy_tree(src,dst):
     for p in src.rglob('*'):
         if p.is_file(): clone(p,dst/p.relative_to(src))
 
+def stage_romfs(source, destination, image_outside):
+    if not image_outside:
+        copy_tree(source, destination)
+        return
+    if not source.is_dir():
+        raise FileNotFoundError(source)
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    # Filter before cloning/copying so a non-APFS volume never needs a second
+    # copy of the image, and a prepared tree may contain only the metadata.
+    for item in source.iterdir():
+        if item.name.startswith('romfs.bin') and not item.is_dir():
+            continue
+        target = destination / item.name
+        if item.is_dir():
+            copy_tree(item, target)
+        else:
+            clone(item, target)
+
 def configure_app_icon(tree, gen, project, logs, env, vision=False):
     # The home screen icon: the game's own, which the build took from its control data for the Mac app
     # (build/AppIcon.icns, scripts/extract_app_icon.py), as a single-size asset catalog. Without it the app had none.
@@ -310,9 +330,7 @@ def main():
     res=dest/'GameData';res.mkdir(exist_ok=True)
     copy_tree(game_data,res/'game-data')   # TOTK_GAME_DATA (Sources/main.m)
     romfs=tree/f'extracted/{a.version}/romfs'
-    copy_tree(romfs,res/'romfs')
-    if a.image_outside:   # the index stays (it changes with the build); the 17 GB image is in Documents/GameData (main.m)
-        for p in list((res/'romfs').glob('romfs.bin*')): p.unlink()
+    stage_romfs(romfs,res/'romfs',a.image_outside)
     for src,dst in [(tree/f'extracted/{a.version}/romfs-patches',res/'romfs-patches'),
                     (tree/f'extracted/{a.version}/romfs-patches-out',res/'romfs-patches-out'),
                     (tree/'extracted/firmware/shared-fonts',res/'shared-fonts')]:
