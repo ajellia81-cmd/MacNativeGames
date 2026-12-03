@@ -45,6 +45,17 @@ jobs:
           xcrun --sdk iphoneos clang -target arm64-apple-ios26.0 \
             -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -c "$scratch/check.c" -o "$scratch/check.o"
           test "$(xcrun lipo -archs "$scratch/check.o")" = arm64
+      - name: Compile the iOS picture settings and run profile regressions
+        run: |
+          scratch="$(mktemp -d "$RUNNER_TEMP/totk-picture.XXXXXX")"
+          trap 'rm -rf "$scratch"' EXIT
+          source=games/totk/ios/Sources
+          xcrun --sdk iphoneos clang -target arm64-apple-ios26.0 \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -fobjc-arc \
+            -DTOTK_GAME_V143=1 -c "$source/picture_settings.m" -o "$scratch/picture_settings.o"
+          xcrun --sdk macosx clang -std=c11 -Wall -Wextra -I"$source" \
+            "$source/picture_profile.c" tests/test_picture_profile.c -o "$scratch/picture-profile-test"
+          "$scratch/picture-profile-test"
       - name: Verify the pinned 1.4.3 metadata
         run: |
           python3 - <<'PY'
