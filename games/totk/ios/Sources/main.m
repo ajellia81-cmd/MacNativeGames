@@ -605,6 +605,14 @@ static void apply_display_settings(void) {
     pp_picture pic = totk_current_picture(&profile, &mfx);
     pp_env env;
     pp_env_build(&pic, mfx, PP_THIS_GAME, &env);   /* Breath of the Wild, Tears of the Kingdom 1.4.3, or 1.0 / 1.2.1 */
+#if defined(TOTK_GAME_V143) && !defined(GAME_BOTW) && !SHELL_PORT
+    CGSize screenPixels = UIScreen.mainScreen.nativeBounds.size;
+    if (MIN(screenPixels.width, screenPixels.height) == 1320 &&
+        MAX(screenPixels.width, screenPixels.height) == 2868) {
+        // Match the panel's pixels while the picture profile still owns the scene size.
+        setenv("TOTK_IOS_DRAWABLE_H", "0", 0);
+    }
+#endif
     for (int i = 0; i < env.n; i++) if (env.v[i].value) setenv(env.v[i].name, env.v[i].value, 0);
     fprintf(stderr, "[totk] picture: profile %s, metalfx %s; %s, scene %s, taa %s, %s fps, drawable %s\n",
             pp_profile_key(profile), pp_metalfx_key(mfx), getenv("TOTK_OPERATION_MODE") ?: "?", getenv("TOTK_RENDER_RES") ?: "?",
