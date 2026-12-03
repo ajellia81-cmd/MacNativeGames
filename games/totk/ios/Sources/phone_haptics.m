@@ -198,8 +198,12 @@ static void update_active(void) {
     BOOL foreground = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
     BOOL wantOn = foreground && !pad;
     BOOL was = atomic_exchange(&active, wantOn ? 1 : 0);
-    if (wantOn && !was) fprintf(stderr, "[phone-haptics] on: the iPhone's Taptic Engine follows the game's rumble\n");
-    else if (!wantOn && was) {
+    if (wantOn && !was) {
+        fprintf(stderr, "[phone-haptics] on: the iPhone's Taptic Engine follows the game's rumble\n");
+        dispatch_async(queue, ^{
+            if (atomic_load(&active)) ensure_engine();
+        });
+    } else if (!wantOn && was) {
         fprintf(stderr, "[phone-haptics] off: %s\n", pad ? "a controller is connected" : "the app is not active");
         dispatch_async(queue, ^{ stop_all(); });
     }
