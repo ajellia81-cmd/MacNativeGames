@@ -1,4 +1,5 @@
 #import "picture_settings.h"
+#import <UIKit/UIKit.h>
 #include <stdio.h>
 
 static NSUserDefaults *defaults(void) { return NSUserDefaults.standardUserDefaults; }
@@ -81,5 +82,16 @@ void totk_migrate_picture_rows(void) {
                 pic.mode == PP_DOCKED ? "docked" : "handheld", pp_scene_key(pic.scene_w)[0] ? pp_scene_key(pic.scene_w) : "automatic",
                 pic.taa, pic.fps, pp_metalfx_key(mfx));
     }
+#if defined(TOTK_GAME_V143) && !defined(GAME_BOTW) && !SHELL_PORT
+    if (!any && !stored[@"TOTK_PICTURE_PROFILE"] && !stored[@"TOTK_CUSTOM_MODE"] &&
+        UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
+        pp_picture initial = {
+            .mode = PP_HANDHELD,
+            .fps = 30,
+            .aspect_169 = 1,
+        };
+        totk_save_custom_picture(&initial);
+    }
+#endif
     [d setBool:YES forKey:@"TOTK_PICTURE_MIGRATED"];
 }
