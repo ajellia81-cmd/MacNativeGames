@@ -198,10 +198,11 @@ def make(gpus, host, rewritten, lists, want_from, seed, work, sdk, run, cwd, log
     run(args, cwd, log, env) and clone(src, dst) are the build's own."""
     import time
     script = Path(__file__).resolve()
-    want = hashlib.sha256(f'pipeline-schema:{SCHEMA}\0'.encode() + b''.join(Path(p).read_bytes() for p in want_from)).hexdigest()
-    # Under its own name: the game lock takes any totk-native* process for a game that does not use it (runtime/game_slot.c
-    # pid_is_game), and the player's game waited until this packaging step ended (2026-10-29). It is a tool, not a game.
-    tool = host.with_name('ios-pipeline-archive'); tool.unlink(missing_ok=True); clone(host, tool)
+    if gpus:
+        want = hashlib.sha256(f'pipeline-schema:{SCHEMA}\0'.encode() + b''.join(Path(p).read_bytes() for p in want_from)).hexdigest()
+        # Under its own name: the game lock takes any totk-native* process for a game that does not use it (runtime/game_slot.c
+        # pid_is_game), and the player's game waited until this packaging step ended (2026-10-29). It is a tool, not a game.
+        tool = host.with_name('ios-pipeline-archive'); tool.unlink(missing_ok=True); clone(host, tool)
     def mac_pipelines(folder, log):
         stamp = folder / 'seed.txt'
         recheck = mac_cache(folder, want)   # kept and checked against this runtime, never thrown away (device_pipelines.mac_cache)
