@@ -1,0 +1,154 @@
+name: TOTK 1.4.3 private IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: totk-ios-private-ipa
+  cancel-in-progress: false
+
+jobs:
+  package:
+    # This repository variable must stay unset until a separate authorization
+    # covers the input and delivery adapter. Environment approval still applies.
+    if: >-
+      github.repository == 'ajellia81-cmd/MacNativeGames' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.default_branch == 'main' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      github.run_attempt == 1 &&
+      vars.TOTK_PRIVATE_ROUTE_READY == 'true'
+    environment: totk-ios-manual
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Check out the reviewed workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Check out the pinned public iOS port
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c133d1fff0df8e980abd2fd00b44c62532f3c64f
+          path: port-source
+          persist-credentials: false
+
+      - name: Check Apple tools and private route
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos --find metal >/dev/null
+          test -f scripts/totk-ios-private-route.sh || {
+            printf '%s\n' 'The private route adapter has not been configured.' >&2
+            exit 1
+          }
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/totk-private.XXXXXXXX")"
+          printf 'TOTK_WORK=%s\n' "$work" >> "$GITHUB_ENV"
+
+      # The reviewed adapter must verify the prepared bundle and stage a
+      # compatible work tree and Python environment. Raw ROMs and keys stay
+      # outside this workflow.
+      - name: Stage verified private prepared inputs
+        run: |
+          umask 077
+          if ! bash scripts/totk-ios-private-route.sh prepare "$TOTK_WORK" "$GITHUB_WORKSPACE/port-source" >/dev/null 2>&1; then
+            printf '%s\n' 'Private input preparation failed.' >&2
+            exit 1
+          fi
+
+      - name: Link and verify the unsigned iOS IPA
+        env:
+          MNG_REPO: ${{ github.workspace }}/port-source
+        run: |
+          umask 077
+          tree="$TOTK_WORK/tree"
+          exports="$TOTK_WORK/exported-text"
+          output="$TOTK_WORK/output"
+          mkdir -- "$output"
+          test -s "$tree/build/AppIcon.icns"
+          for lib in libtotk_xlate_bootstrap.o libtotk_xlate.a libtotk_spirv_cross.a; do
+            test -s "$tree/build/ios-xlate/$lib"
+          done
+          test -s "$TOTK_WORK/display-name"
+          test -s "$TOTK_WORK/export-manifest.sha256"
+          display_name="$(cat "$TOTK_WORK/display-name")"
+          digest="$(cat "$TOTK_WORK/export-manifest.sha256")"
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+
+          if ! "$tree/.venv/bin/python" "$MNG_REPO/games/totk/ios/tools/build_ipa.py" \
+            --tree "$tree" --out "$output/TOTK.ipa" --logs "$TOTK_WORK/logs" \
+            --version v143 --platform ios --image-outside --device-gpu none \
+            --exported-text "$exports" --exported-text-manifest-sha256 "$digest" \
+            --app-name "$display_name" --bundle-id org.macnativegames.totk >/dev/null 2>&1; then
+            printf '%s\n' 'Private iOS link or packaging failed.' >&2
+            exit 1
+          fi
+          if ! python3 - "$output/TOTK.ipa" "$TOTK_WORK" "$display_name" <<'PY' >/dev/null 2>&1
+          import pathlib
+          import plistlib
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import zipfile
+
+          ipa, work, name = sys.argv[1:]
+          with zipfile.ZipFile(ipa) as archive:
+              entries = archive.namelist()
+              if len(entries) != len(set(entries)):
+                  raise ValueError("Duplicate IPA entries")
+              for entry in entries:
+                  parts = entry.lower().split("/")
+                  if entry.startswith("/") or ".." in parts:
+                      raise ValueError("Unexpected IPA path")
+                  if any(p.endswith((".keys", ".xci", ".nsp", ".nca")) or p.startswith("romfs.bin") for p in parts):
+                      raise ValueError("Excluded data in IPA")
+              prefix = "Payload/TOTK.app/"
+              info = plistlib.loads(archive.read(prefix + "Info.plist"))
+              if (info.get("CFBundleDisplayName"), info.get("CFBundleIdentifier"), info.get("CFBundleExecutable")) != (
+                  name, "org.macnativegames.totk", "TOTK"
+              ):
+                  raise ValueError("Unexpected app identity")
+              executable = pathlib.Path(work) / "verify-executable"
+              with archive.open(prefix + "TOTK") as source, executable.open("xb") as target:
+                  header = source.read(16)
+                  magic, cpu, _, filetype = struct.unpack("<4I", header)
+                  if (magic, cpu, filetype) != (0xfeedfacf, 0x0100000c, 2):
+                      raise ValueError("Expected ARM64 Mach-O executable")
+                  target.write(header)
+                  shutil.copyfileobj(source, target)
+              build = subprocess.check_output(["xcrun", "vtool", "-show-build", executable], text=True)
+              if [line.split()[-1] for line in build.splitlines() if line.strip().startswith("platform ")] != ["IOS"]:
+                  raise ValueError("Expected iOS device binary")
+              if archive.testzip() is not None:
+                  raise ValueError("Corrupt IPA")
+          PY
+          then
+            printf '%s\n' 'Private IPA verification failed.' >&2
+            exit 1
+          fi
+          test -d "$output/TOTK-shader-seed"
+          printf '%s\n' 'Verified unsigned iOS IPA.'
+
+      # Only a separately approved output-only adapter may deliver the result.
+      # There is no public artifact or cache.
+      - name: Deliver the verified IPA privately
+        run: |
+          if ! bash scripts/totk-ios-private-route.sh deliver "$TOTK_WORK" >/dev/null 2>&1; then
+            printf '%s\n' 'Private IPA delivery failed.' >&2
+            exit 1
+          fi
+
+      - name: Remove the temporary private workspace
+        if: always()
+        run: |
+          if [[ "${TOTK_WORK:-}" == "$RUNNER_TEMP"/totk-private.* ]]; then
+            rm -rf -- "$TOTK_WORK"
+          fi
