@@ -1,0 +1,59 @@
+name: TOTK iOS toolchain preflight
+on:
+  push:
+    branches: [totk-ios-18-pro-max]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios-toolchain:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify ARM64, Xcode, and iPhoneOS SDK
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iPhoneOS SDK $sdk"
+          test "${sdk%%.*}" -ge 26
+          xcrun --sdk iphoneos --find clang
+          xcrun --sdk iphoneos --find metal
+          xcrun --sdk iphoneos --find metallib
+          df -h "$RUNNER_TEMP"
+      - name: Compile device Metal and ARM64 samples
+        run: |
+          scratch="$(mktemp -d "$RUNNER_TEMP/totk-preflight.XXXXXX")"
+          trap 'rm -rf "$scratch"' EXIT
+          cat > "$scratch/check.metal" <<'METAL'
+          #include <metal_stdlib>
+          using namespace metal;
+          kernel void check(device uint *result [[buffer(0)]],
+                            uint index [[thread_position_in_grid]]) {
+              result[index] = index;
+          }
+          METAL
+          xcrun --sdk iphoneos metal -c "$scratch/check.metal" -o "$scratch/check.air"
+          xcrun --sdk iphoneos metallib "$scratch/check.air" -o "$scratch/check.metallib"
+          test -s "$scratch/check.metallib"
+          printf '%s\n' 'int main(void) { return 0; }' > "$scratch/check.c"
+          xcrun --sdk iphoneos clang -target arm64-apple-ios26.0 \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -c "$scratch/check.c" -o "$scratch/check.o"
+          test "$(xcrun lipo -archs "$scratch/check.o")" = arm64
+      - name: Verify the pinned 1.4.3 metadata
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          manifest = json.loads(Path("games/totk/assets/expected-v1.4.3.json").read_text())
+          assert manifest["title_id"] == "0100F2C0115B6000"
+          assert manifest["display_version"] == "1.4.3"
+          assert manifest["version"] == 720896
+          assert "korean" in manifest["shared_fonts_sha256"]
+          PY
