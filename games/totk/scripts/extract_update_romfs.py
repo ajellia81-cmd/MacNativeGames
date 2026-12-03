@@ -5,19 +5,24 @@ Temporary common-ticket keys are private files, never arguments or log output.
 The caller additionally verifies the resulting image against its known version hash.
 """
 import argparse
+from contextlib import contextmanager, nullcontext, suppress
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 from extract_exefs import (load_keys, container_entries, common_tickets, nca_inventory,
                            program_nca, record_offset, require)
 from extract_romfs import index_romfs
 from romfs_stream import scan, select
+from split_7z_reader import Split7zMember
 
 # Some keys files hold these as 17 bytes: the 16-byte source plus a trailing NUL.
 # hactool exits unless the value is exactly 16 bytes, before any BKTR check.
@@ -72,13 +77,52 @@ def check_merge_log(code, log, failure_log):
     require(all(re.search(rf'Level {i} \(GOOD\)', log) for i in range(6)), 'Missing verified IVFC levels')
 
 
-def pipe_merge(command, environment, log_path, failure_log, read):
+@contextmanager
+def base_bridge(reader, start, size, environment):
+    """Serve the native process's bounded reads on an inherited, local socketpair."""
+    if reader is None:
+        yield environment, ()
+        return
+    require(0 <= start < start + size <= reader.size, 'Base range outside split member')
+    errors = []
+    pair = socket.socketpair()
+    with pair[0] as server, pair[1] as client:
+        def serve():
+            with server.makefile('rb') as requests:
+                try:
+                    while request := requests.read(16):
+                        if len(request) != 16:
+                            raise OSError('Truncated native read request')
+                        offset, length = struct.unpack('<QQ', request)
+                        if not 0 < length <= 1 << 20 or not start <= offset <= offset + length <= start + size:
+                            raise OSError('Native read outside base range')
+                        reader.seek(offset)
+                        data = reader.read(length)
+                        if len(data) != length:
+                            raise OSError('Short native base read')
+                        server.sendall(b'\x00' + data)
+                except (OSError, ValueError) as error:
+                    errors.append(error)
+                    with suppress(OSError):
+                        server.shutdown(socket.SHUT_RDWR)
+        worker = Thread(target=serve)
+        worker.start()
+        try:
+            yield dict(environment, MNG_BASE_RANGE_FD=str(client.fileno())), (client.fileno(),)
+        finally:
+            client.close()
+            worker.join()
+        if errors:
+            raise OSError('Split base input bridge failed') from errors[0]
+
+
+def pipe_merge(command, environment, log_path, failure_log, read, inherited=()):
     with log_path.open('w') as log:
         reader, writer = os.pipe()
         with os.fdopen(reader, 'rb') as stream, os.fdopen(writer, 'wb') as sink:
             arguments = [argument.replace('{section_output}', f'/proc/self/fd/{writer}') for argument in command]
             with subprocess.Popen(arguments, env=environment, stdout=log, stderr=subprocess.STDOUT,
-                                  pass_fds=(writer,)) as child:
+                                  pass_fds=(writer, *inherited)) as child:
                 sink.close()
                 try:
                     value = read(stream)
@@ -91,7 +135,7 @@ def pipe_merge(command, environment, log_path, failure_log, read):
 
 
 def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
-          stream_selection=None, expected_size=None, expected_hash=None):
+          stream_selection=None, expected_size=None, expected_hash=None, base_reader=None):
     require(not output.exists(), 'Output exists')
     if stream_selection is not None:
         require(sys.platform == 'linux', 'Stream merge needs Linux /proc/self/fd')
@@ -100,13 +144,18 @@ def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
         require(expected_size is not None and expected_size >= 80 and
                 re.fullmatch(r'[a-f0-9]{64}', expected_hash or '') is not None,
                 'Stream merge requires a trusted size and SHA-256')
+    require(base_reader is None or (stream_selection is not None and base_romfs is None),
+            'A split base requires Linux stream selection and no pre-extracted base image')
     keys = load_keys(keys_path)
     inputs = []
     tickets = {}
     sources = ((update, True),) if base_romfs else ((base, False), (update, True))
     for source, is_update in sources:
-        with source.open('rb') as f:
-            kind, entries = container_entries(f, source.stat().st_size)
+        streamed = base_reader if not is_update else None
+        input_file = nullcontext(streamed) if streamed is not None else source.open('rb')
+        size = streamed.size if streamed is not None else source.stat().st_size
+        with input_file as f:
+            kind, entries = container_entries(f, size)
             require(not is_update or kind == 'nsp', 'Update must be an NSP')
             found = common_tickets(f, entries)
             for rights, key in found.items():
@@ -142,6 +191,7 @@ def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
         result.mkdir()
         base_arg = '--baseromfs='+str(Path(base_romfs).resolve()) if base_romfs else '--basenca='+str(base.resolve())
         environment = dict(os.environ, MNG_TITLE_KEYS=str(keyfile))
+        environment.pop('MNG_BASE_RANGE_FD', None)
         environment.pop('MNG_BASE_RANGE_OFFSET', None); environment.pop('MNG_BASE_RANGE_SIZE', None)
         if not base_romfs:
             environment.update(MNG_BASE_RANGE_OFFSET=str(record_offset(inputs[0][1])),
@@ -164,8 +214,12 @@ def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
         else:
             # Output stays inside the temporary directory until the entire
             # stream, both IVFC checks and the selected payloads are verified.
-            files = pipe_merge(command, environment, tmp/'index-merge.log', failure_log,
-                               lambda stream: scan(stream, expected_size, expected_hash))
+            def stream_pass(name, read):
+                _, base_record, _ = inputs[0]
+                with base_bridge(base_reader, record_offset(base_record), base_record['size'], environment) as (env, fds):
+                    return pipe_merge(command, env, tmp/name, failure_log, read, fds)
+
+            files = stream_pass('index-merge.log', lambda stream: scan(stream, expected_size, expected_hash))
             names = set(stream_selection)
             lookup = {row['path']: row['size'] for row in files}
             require(len(names) == len(stream_selection) and names <= lookup.keys(),
@@ -173,8 +227,8 @@ def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
             require(shutil.disk_usage(result).free > sum(lookup[name] for name in names),
                     'Selected files exceed available space')
             if names:
-                pipe_merge(command, environment, tmp/'selection-merge.log', failure_log,
-                           lambda stream: select(stream, expected_size, expected_hash, files, stream_selection, result/'files'))
+                stream_pass('selection-merge.log',
+                            lambda stream: select(stream, expected_size, expected_hash, files, stream_selection, result/'files'))
             size, digest = expected_size, expected_hash
         report = dict(status='pass', romfs_size=size, romfs_sha256=digest,
                       files=files, integrity='BKTR merge; all six IVFC levels verified')
@@ -185,7 +239,7 @@ def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
     print(json.dumps(dict(status='pass', files=len(files), sha256=digest)))
 
 
-if __name__ == '__main__':
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('base', type=Path)
     parser.add_argument('update', type=Path)
@@ -196,9 +250,24 @@ if __name__ == '__main__':
     parser.add_argument('--stream-selection', type=Path, help='JSON array of file paths to retain, or [] to index only (Linux)')
     parser.add_argument('--expected-size', type=int, help='trusted byte size of the entire merged RomFS')
     parser.add_argument('--expected-sha256', help='trusted SHA-256 of the entire merged RomFS')
+    parser.add_argument('--base-7z-member', help='exact member name in a local split archive (base is the first volume)')
+    parser.add_argument('--base-7z-size', type=int, help='trusted decoded byte size of the base archive member')
+    parser.add_argument('--base-7z-volume', action='append', type=Path, default=[], help='each additional local volume in order')
     args = parser.parse_args()
     selection = json.loads(args.stream_selection.read_text()) if args.stream_selection is not None else None
     if args.stream_selection is not None and selection is None:
         parser.error('--stream-selection must contain a JSON array')
-    merge(args.base, args.update, args.keys, args.hactool, args.output, base_romfs=args.base_romfs,
-          stream_selection=selection, expected_size=args.expected_size, expected_hash=args.expected_sha256)
+    using_archive = bool(args.base_7z_member or args.base_7z_size is not None or args.base_7z_volume)
+    if using_archive and (not args.base_7z_member or args.base_7z_size is None or args.base_7z_size < 80
+                          or selection is None or args.base_romfs is not None or sys.platform != 'linux'):
+        parser.error('split input requires a member, size and Linux stream selection')
+    base = (Split7zMember([args.base, *args.base_7z_volume], args.base_7z_member, args.base_7z_size)
+            if using_archive else nullcontext(None))
+    with base as reader:
+        merge(args.base, args.update, args.keys, args.hactool, args.output, base_romfs=args.base_romfs,
+              stream_selection=selection, expected_size=args.expected_size, expected_hash=args.expected_sha256,
+              base_reader=reader)
+
+
+if __name__ == '__main__':
+    main()

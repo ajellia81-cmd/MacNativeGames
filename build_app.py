@@ -1112,17 +1112,52 @@ def build_hactool(tree, logs):
         text = feature_macros + text
         main.write_text(text)
     hook = 'static FILE *mng_open_base(const char *path)'
-    if hook not in text:
+    if hook not in text or 'mng_bridge_read' not in text:
         helper = r'''
 #include <limits.h>
+#if defined(__linux__)
+#include <errno.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
-typedef struct { FILE *file; off_t start, size, position; } mng_base_range;
+static int mng_socket_transfer(int fd, void *buffer, size_t size, int sending) {
+    unsigned char *cursor = buffer;
+    while (size) {
+        ssize_t n = sending ? send(fd, cursor, size, MSG_NOSIGNAL) : recv(fd, cursor, size, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        cursor += n; size -= (size_t)n;
+    }
+    return 0;
+}
+static ssize_t mng_bridge_read(int fd, uint64_t offset, char *buffer, size_t count) {
+    unsigned char request[16], status;
+    if (count > (1u << 20)) count = 1u << 20;
+    for (unsigned i = 0; i < 8; ++i) {
+        request[i] = (unsigned char)(offset >> (8 * i));
+        request[8 + i] = (unsigned char)((uint64_t)count >> (8 * i));
+    }
+    if (mng_socket_transfer(fd, request, sizeof request, 1) ||
+        mng_socket_transfer(fd, &status, 1, 0) || status ||
+        mng_socket_transfer(fd, buffer, count, 0)) return -1;
+    return (ssize_t)count;
+}
+#endif
+
+typedef struct { FILE *file; int bridge; off_t start, size, position; } mng_base_range;
 static ssize_t mng_base_read_range(void *cookie, char *buffer, size_t count) {
     mng_base_range *range = cookie;
     off_t left = range->size - range->position;
     if ((uintmax_t)left < count) count = (size_t)left;
     if (count > SSIZE_MAX) count = SSIZE_MAX;
     if (!count) return 0;
+#if defined(__linux__)
+    if (!range->file) {
+        ssize_t read = mng_bridge_read(range->bridge, (uint64_t)(range->start + range->position), buffer, count);
+        if (read > 0) range->position += read;
+        return read;
+    }
+#endif
     if (fseeko(range->file, range->start + range->position, SEEK_SET)) return -1;
     size_t got = fread(buffer, 1, count, range->file);
     if (!got && ferror(range->file)) return -1;
@@ -1137,7 +1172,7 @@ static off_t mng_base_seek_range(void *cookie, off_t offset, int whence) {
 }
 static int mng_base_close(void *cookie) {
     mng_base_range *range = cookie;
-    int result = fclose(range->file); free(range); return result;
+    int result = range->file ? fclose(range->file) : 0; free(range); return result;
 }
 #if defined(__APPLE__)
 static int mng_base_read(void *cookie, char *buffer, int count) {
@@ -1165,9 +1200,23 @@ static FILE *mng_open_base(const char *path) {
     if (!*start || !*size || *end1 || *end2 || a > INT64_MAX || !n || n > INT64_MAX - a) return NULL;
     mng_base_range *range = calloc(1, sizeof(*range));
     if (!range) return NULL;
-    range->file = fopen(path, "rb"); range->start = (off_t)a; range->size = (off_t)n;
-    if (!range->file) { free(range); return NULL; }
-    if (fseeko(range->file, 0, SEEK_END) || ftello(range->file) < (off_t)(a + n)) { mng_base_close(range); return NULL; }
+    range->start = (off_t)a; range->size = (off_t)n;
+#if defined(__linux__)
+    const char *bridge = getenv("MNG_BASE_RANGE_FD");
+    if (bridge) {
+        char *tail;
+        long descriptor = strtol(bridge, &tail, 10);
+        if (!*bridge || *tail || descriptor < 3 || descriptor > INT_MAX) { free(range); return NULL; }
+        range->bridge = (int)descriptor;
+    } else
+#endif
+    {
+        range->file = fopen(path, "rb");
+        if (!range->file) { free(range); return NULL; }
+        if (fseeko(range->file, 0, SEEK_END) || ftello(range->file) < (off_t)(a + n)) {
+            mng_base_close(range); return NULL;
+        }
+    }
 #if defined(__APPLE__)
     FILE *view = funopen(range, mng_base_read, NULL, mng_base_seek, mng_base_close);
 #else
@@ -1181,6 +1230,13 @@ static FILE *mng_open_base(const char *path) {
 }
 '''
         marker = 'int main(int argc, char **argv)'
+        if hook in text:
+            previous = text.rfind('#include <limits.h>', 0, text.index(hook))
+            if previous < 0:   # older Darwin-only cached helper
+                previous = text.index('typedef struct { FILE *file; off_t start, size, position; } mng_base_range;')
+            text = text[:previous] + text[text.index(marker, previous):]
+            text = text.replace('nca_ctx.tool_ctx->base_file = mng_open_base(optarg)',
+                                'nca_ctx.tool_ctx->base_file = fopen(optarg, "rb")')
         if text.count(marker) != 1 or text.count('nca_ctx.tool_ctx->base_file = fopen(optarg, "rb")') != 2:
             raise BuildError('pinned hactool bounded base-file hook changed')
         text = text.replace(marker, helper + '\n' + marker)
