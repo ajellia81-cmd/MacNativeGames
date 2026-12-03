@@ -204,6 +204,37 @@ def url_scheme(version):
     mng-oot, mng-dkb, mng-pkp."""
     return 'mng-'+('botw' if version.startswith('botw') else 'totk' if version in ('v0','v121','v143') else version)
 
+def verified_exported_text(folder, expected_manifest_hash, rewritten, modules):
+    """Accept only a complete, separately authenticated export manifest and matching segment files."""
+    import hashlib
+
+    manifest = folder / 'export-manifest.json'
+    if manifest.is_symlink():
+        raise RuntimeError('prepared export manifest must be a regular file')
+    raw = manifest.read_bytes()
+    if not expected_manifest_hash or hashlib.sha256(raw).hexdigest() != expected_manifest_hash:
+        raise RuntimeError('prepared export manifest digest mismatch')
+    record = json.loads(raw)
+    if not isinstance(record, dict) or record.get('version') != 'v143':
+        raise RuntimeError('prepared export requires a v1.4.3 manifest')
+    for base, field, suffixes in (
+        (folder, 'files', ('x0.bin', 'x1.bin')),
+        (rewritten, 'rewritten', ('patched.bin', 'fixups.tsv')),
+    ):
+        files = record.get(field)
+        expected_names = {f'{module}.{suffix}' for module in modules for suffix in suffixes}
+        if not isinstance(files, dict) or set(files) != expected_names:
+            raise RuntimeError('prepared export manifest does not match the module set')
+        for name, digest in files.items():
+            file = base / name
+            if file.is_symlink() or not file.is_file():
+                raise RuntimeError('prepared export must contain regular module files')
+            with file.open('rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                    raise RuntimeError('prepared export module digest mismatch')
+    return folder
+
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--tree',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
@@ -211,7 +242,14 @@ def main():
     p.add_argument('--platform',choices=['ios','visionos'],default='ios')
     p.add_argument('--device-gpu',action='append',default=[],metavar='ARCH',help='compile the pipeline archive here for this device GPU (applegpu_g14p: iPhone 14); auto (default): the iPhones / iPads on the cable; none')
     p.add_argument('--image-outside',action='store_true',help='leave romfs.bin out: the device keeps it in Documents/GameData');p.add_argument('--app-name',default='Tears of the Kingdom');p.add_argument('--bundle-id',default='org.macnativegames.totk')
-    a=p.parse_args(); tree=a.tree.resolve(); ios=tree/'ios';gen=ios/'Gen';logs=a.logs.resolve(); out=a.out.resolve()
+    p.add_argument('--exported-text', type=Path, help='prepared v1.4.3 export-ios text and patch sections with export-manifest.json')
+    p.add_argument('--exported-text-manifest-sha256', help='trusted SHA-256 of the prepared export manifest')
+    a=p.parse_args()
+    if bool(a.exported_text) != bool(a.exported_text_manifest_sha256):
+        p.error('prepared export needs its directory and trusted manifest SHA-256')
+    if a.exported_text and (a.version != 'v143' or a.platform != 'ios' or not a.image_outside or a.device_gpu != ['none']):
+        p.error('prepared export is for iOS v1.4.3, external RomFS and --device-gpu none')
+    tree=a.tree.resolve(); ios=tree/'ios';gen=ios/'Gen';logs=a.logs.resolve(); out=a.out.resolve()
     if out.suffix.lower() not in ('.ipa','.app'): raise RuntimeError('iOS output path must end in .ipa (or .app: the unsigned folder)')
     env=dict(os.environ,DEVELOPER_DIR=developer_dir())
     vision=a.platform=='visionos'; sdk_name='xros' if vision else 'iphoneos'
@@ -234,9 +272,12 @@ def main():
     # The Settings pane chooses the scene size at launch, but the size patch is code the phone cannot write: export
     # with one valid size so the patch is embedded, then the device's own TOTK_RENDER_RES (main.m from the pane) drives
     # it. Without this the embedded code keeps the game's handheld size and the pane's scene row does nothing.
-    e=dict(env,TOTK_EXPORT_IOS=str(modules),TOTK_RENDER_RES='1280x720')
-    run([host,rewritten,'export-ios'],tree,logs/'export-ios.log',e)
     names=['main',*(f'subsdk{i}' for i in range(10) if (rewritten/f'subsdk{i}.patched.bin').is_file()),'sdk']
+    if a.exported_text is None:
+        e=dict(env,TOTK_EXPORT_IOS=str(modules),TOTK_RENDER_RES='1280x720')
+        run([host,rewritten,'export-ios'],tree,logs/'export-ios.log',e)
+    else:
+        modules = verified_exported_text(a.exported_text.resolve(), a.exported_text_manifest_sha256, rewritten, names)
     flags=subprocess.check_output([sys.executable,ios/'tools/gen_embed.py',rewritten,gen/'embed.S','--text-dir',modules,*names],text=True,env=env).strip()
     # The app's sources use version-specific patch and generated runtime tables.
     project=project_for_platform((ios/'project.yml').read_text(),a.platform)
