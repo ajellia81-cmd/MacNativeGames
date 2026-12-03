@@ -1,4 +1,4 @@
-"""Network-free fixtures for private input and output boundaries."""
+"""Network-free fixtures for private input and output boundaries on macOS."""
 import hashlib
 import io
 import os
