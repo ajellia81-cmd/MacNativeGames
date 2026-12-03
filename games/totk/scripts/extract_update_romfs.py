@@ -12,10 +12,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from extract_exefs import (load_keys, container_entries, common_tickets, nca_inventory,
                            program_nca, record_offset, require)
 from extract_romfs import index_romfs
+from romfs_stream import scan, select
 
 # Some keys files hold these as 17 bytes: the 16-byte source plus a trailing NUL.
 # hactool exits unless the value is exactly 16 bytes, before any BKTR check.
@@ -57,8 +59,47 @@ def hactool_prod_keys(source, target):
         f.write('\n'.join(lines) + ('\n' if lines else ''))
 
 
-def merge(base, update, keys_path, hactool, output, *, base_romfs=None):
+def check_merge_log(code, log, failure_log):
+    # hactool also verifies the NCA's fixed-key and NPDM signatures, which need Nintendo's public keys:
+    # without them it always prints those two lines as (FAIL). They are not data failures; the six IVFC
+    # levels and the image SHA-256 recorded below decide whether the merge worked.
+    unsigned = re.compile(r'\s*(?:Fixed-Key Signature|NPDM Signature) \(FAIL\)')
+    checked = '\n'.join(line for line in log.splitlines() if not unsigned.match(line))
+    if code or re.search(r'\(FAIL\)|\(INVALID\)|Failed to|Error:', checked):
+        # hactool repeats a key it cannot parse ("Key (<value>) must be 32 hex digits!"): keep no long hex in the log
+        failure_log.write_text(re.sub(r'[0-9A-Fa-f]{32,}', '<hex removed>', log))
+    require(code == 0 and not re.search(r'\(FAIL\)|\(INVALID\)|Failed to|Error:', checked), 'BKTR verification failed')
+    require(all(re.search(rf'Level {i} \(GOOD\)', log) for i in range(6)), 'Missing verified IVFC levels')
+
+
+def pipe_merge(command, environment, log_path, failure_log, read):
+    with log_path.open('w') as log:
+        reader, writer = os.pipe()
+        with os.fdopen(reader, 'rb') as stream, os.fdopen(writer, 'wb') as sink:
+            arguments = [argument.replace('{section_output}', f'/proc/self/fd/{writer}') for argument in command]
+            with subprocess.Popen(arguments, env=environment, stdout=log, stderr=subprocess.STDOUT,
+                                  pass_fds=(writer,)) as child:
+                sink.close()
+                try:
+                    value = read(stream)
+                except BaseException:
+                    child.kill()
+                    raise
+                code = child.wait()
+    check_merge_log(code, log_path.read_text(), failure_log)
+    return value
+
+
+def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
+          stream_selection=None, expected_size=None, expected_hash=None):
     require(not output.exists(), 'Output exists')
+    if stream_selection is not None:
+        require(sys.platform == 'linux', 'Stream merge needs Linux /proc/self/fd')
+        require(isinstance(stream_selection, list) and all(isinstance(name, str) for name in stream_selection),
+                'Expected a JSON array of RomFS paths')
+        require(expected_size is not None and expected_size >= 80 and
+                re.fullmatch(r'[a-f0-9]{64}', expected_hash or '') is not None,
+                'Stream merge requires a trusted size and SHA-256')
     keys = load_keys(keys_path)
     inputs = []
     tickets = {}
@@ -78,8 +119,14 @@ def merge(base, update, keys_path, hactool, output, *, base_romfs=None):
     sections = [i for i in range(4) if inputs[-1][2][0x400+i*512+4] == 4]
     require(len(sections) == 1, 'Expected one BKTR section')
     output.parent.mkdir(parents=True, exist_ok=True)
-    require(shutil.disk_usage(output.parent).free > inputs[-1][1]['size'] + 18*(1 << 30),
-            'Need about 19 GiB free for the temporary update NCA and merged image')
+    update_size = inputs[-1][1]['size']
+    if stream_selection is None:
+        require(shutil.disk_usage(output.parent).free > update_size + 18*(1 << 30),
+                'Need about 19 GiB free for the temporary update NCA and merged image')
+    else:
+        require(shutil.disk_usage(output.parent).free > update_size,
+                'Not enough space to stage the temporary update NCA')
+    failure_log = output.parent / (output.name + '-failure.log')
     if base_romfs:
         require(Path(base_romfs).is_file(), 'Previous-version RomFS is missing')
     with tempfile.TemporaryDirectory(prefix='update-merge-', dir=output.parent) as tmp:
@@ -103,27 +150,36 @@ def merge(base, update, keys_path, hactool, output, *, base_romfs=None):
         hactool_prod_keys(keys_path, hactool_keys)
         command = [str(hactool.resolve()), '-x', '-y', '--disablekeywarns', '--suppresskeys',
                    '-k', str(hactool_keys.resolve()), base_arg,
-                   f'--section{sections[0]}='+str(result/'romfs.bin'), str(tmp/'update.nca')]
-        with (result/'merge.log').open('w') as log:
-            code = subprocess.run(command, env=environment,
-                                  stdout=log, stderr=subprocess.STDOUT).returncode
-        log = (result/'merge.log').read_text()
-        # hactool also verifies the NCA's fixed-key and NPDM signatures, which need Nintendo's public keys:
-        # without them it always prints those two lines as (FAIL). They are not data failures; the six IVFC
-        # levels and the image SHA-256 recorded below decide whether the merge worked.
-        unsigned = re.compile(r'\s*(?:Fixed-Key Signature|NPDM Signature) \(FAIL\)')
-        checked = '\n'.join(line for line in log.splitlines() if not unsigned.match(line))
-        if code or re.search(r'\(FAIL\)|\(INVALID\)|Failed to|Error:', checked):
-            # hactool repeats a key it cannot parse ("Key (<value>) must be 32 hex digits!"): keep no long hex in the log
-            (output.parent/(output.name+'-failure.log')).write_text(re.sub(r'[0-9A-Fa-f]{32,}', '<hex removed>', log))
-        require(code == 0 and not re.search(r'\(FAIL\)|\(INVALID\)|Failed to|Error:', checked), 'BKTR verification failed')
-        require(all(re.search(rf'Level {i} \(GOOD\)', log) for i in range(6)), 'Missing verified IVFC levels')
-        image = result/'romfs.bin'
-        with image.open('rb') as f:
-            digest = hashlib.file_digest(f, 'sha256').hexdigest()
-        files = index_romfs(image)
-        report = dict(status='pass', romfs_size=image.stat().st_size, romfs_sha256=digest,
+                   f'--section{sections[0]}=' + '{section_output}', str(tmp/'update.nca')]
+        if stream_selection is None:
+            image = result / 'romfs.bin'
+            arguments = [argument.replace('{section_output}', str(image)) for argument in command]
+            with (result/'merge.log').open('w') as log:
+                code = subprocess.run(arguments, env=environment, stdout=log, stderr=subprocess.STDOUT).returncode
+            check_merge_log(code, (result/'merge.log').read_text(), failure_log)
+            with image.open('rb') as f:
+                digest = hashlib.file_digest(f, 'sha256').hexdigest()
+            files = index_romfs(image)
+            size = image.stat().st_size
+        else:
+            # Output stays inside the temporary directory until the entire
+            # stream, both IVFC checks and the selected payloads are verified.
+            files = pipe_merge(command, environment, tmp/'index-merge.log', failure_log,
+                               lambda stream: scan(stream, expected_size, expected_hash))
+            names = set(stream_selection)
+            lookup = {row['path']: row['size'] for row in files}
+            require(len(names) == len(stream_selection) and names <= lookup.keys(),
+                    'Duplicate or missing selected file')
+            require(shutil.disk_usage(result).free > sum(lookup[name] for name in names),
+                    'Selected files exceed available space')
+            if names:
+                pipe_merge(command, environment, tmp/'selection-merge.log', failure_log,
+                           lambda stream: select(stream, expected_size, expected_hash, files, stream_selection, result/'files'))
+            size, digest = expected_size, expected_hash
+        report = dict(status='pass', romfs_size=size, romfs_sha256=digest,
                       files=files, integrity='BKTR merge; all six IVFC levels verified')
+        if stream_selection is not None:
+            report['romfs_layout'] = 'selected-files'
         (result/'index.json').write_text(json.dumps(report, indent=2)+'\n')
         result.rename(output)
     print(json.dumps(dict(status='pass', files=len(files), sha256=digest)))
@@ -137,5 +193,12 @@ if __name__ == '__main__':
     parser.add_argument('--hactool', required=True, type=Path)
     parser.add_argument('--base-romfs', type=Path, help='full decrypted base IVFC section, including hash levels (not a raw RomFS image)')
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--stream-selection', type=Path, help='JSON array of file paths to retain, or [] to index only (Linux)')
+    parser.add_argument('--expected-size', type=int, help='trusted byte size of the entire merged RomFS')
+    parser.add_argument('--expected-sha256', help='trusted SHA-256 of the entire merged RomFS')
     args = parser.parse_args()
-    merge(args.base, args.update, args.keys, args.hactool, args.output, base_romfs=args.base_romfs)
+    selection = json.loads(args.stream_selection.read_text()) if args.stream_selection is not None else None
+    if args.stream_selection is not None and selection is None:
+        parser.error('--stream-selection must contain a JSON array')
+    merge(args.base, args.update, args.keys, args.hactool, args.output, base_romfs=args.base_romfs,
+          stream_selection=selection, expected_size=args.expected_size, expected_hash=args.expected_sha256)
