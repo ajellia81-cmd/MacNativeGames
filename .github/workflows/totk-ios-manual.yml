@@ -40,6 +40,7 @@ jobs:
 
       - name: Check Apple tools and private route
         run: |
+          test "${RUNNER_DEBUG:-0}" != 1
           test "$(uname -m)" = arm64
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
@@ -52,9 +53,6 @@ jobs:
           work="$(mktemp -d "$RUNNER_TEMP/totk-private.XXXXXXXX")"
           printf 'TOTK_WORK=%s\n' "$work" >> "$GITHUB_ENV"
 
-      # The reviewed adapter must verify the prepared bundle and stage a
-      # compatible work tree and Python environment. Raw ROMs and keys stay
-      # outside this workflow.
       # Environment secrets are snapshotted when the job starts. Both tokens
       # must cover the full job because delivery happens on this same runner.
       - name: Check the installation token window
@@ -63,14 +61,24 @@ jobs:
           TOTK_DELIVERY_TOKEN_EXPIRES_AT: ${{ vars.TOTK_DELIVERY_TOKEN_EXPIRES_AT }}
         run: python3 scripts/totk-check-installation.py window
 
+      - name: Prepare only pinned public build tools
+        run: |
+          umask 077
+          if ! bash scripts/totk-ios-private-route.sh setup "$TOTK_WORK" "$GITHUB_WORKSPACE/port-source" >/dev/null 2>&1; then
+            printf '%s\n' 'Public iOS build tool preparation failed.' >&2
+            exit 1
+          fi
+
       - name: Stage verified private prepared inputs
         env:
           TOTK_INSTALLATION_TOKEN: ${{ secrets.TOTK_INPUT_INSTALLATION_TOKEN }}
           TOTK_EXPECTED_REPOSITORY_ID: ${{ vars.TOTK_INPUT_REPOSITORY_ID }}
+          TOTK_PREPARED_RELEASE_ID: ${{ vars.TOTK_PREPARED_RELEASE_ID }}
+          TOTK_PREPARED_SHA256: ${{ vars.TOTK_PREPARED_SHA256 }}
         run: |
           umask 077
           python3 scripts/totk-check-installation.py scope
-          if ! bash scripts/totk-ios-private-route.sh prepare "$TOTK_WORK" "$GITHUB_WORKSPACE/port-source" >/dev/null 2>&1; then
+          if ! bash scripts/totk-ios-private-route.sh prepare "$TOTK_WORK" >/dev/null 2>&1; then
             printf '%s\n' 'Private input preparation failed.' >&2
             exit 1
           fi
@@ -80,7 +88,9 @@ jobs:
           MNG_REPO: ${{ github.workspace }}/port-source
         run: |
           umask 077
-          tree="$TOTK_WORK/tree"
+          export MNG_DEPS_CACHE="$TOTK_WORK/deps-cache"
+          export PATH="$(cat "$TOTK_WORK/tools-path"):$PATH"
+          tree="$TOTK_WORK/source-work/totk"
           exports="$TOTK_WORK/exported-text"
           output="$TOTK_WORK/output"
           mkdir -- "$output"
@@ -147,9 +157,10 @@ jobs:
             exit 1
           fi
           test -d "$output/TOTK-shader-seed"
+          touch "$TOTK_WORK/ipa-verified"
           printf '%s\n' 'Verified unsigned iOS IPA.'
 
-      # Only a separately approved output-only adapter may deliver the result.
+      # The delivery token is scoped to the private output repository.
       # There is no public artifact or cache.
       - name: Deliver the verified IPA privately
         env:
