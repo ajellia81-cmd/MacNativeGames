@@ -234,6 +234,11 @@ def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
                       files=files, integrity='BKTR merge; all six IVFC levels verified')
         if stream_selection is not None:
             report['romfs_layout'] = 'selected-files'
+            selected_sha256 = {}
+            for name in sorted(names):
+                with (result / 'files' / name).open('rb') as selected:
+                    selected_sha256[name] = hashlib.file_digest(selected, 'sha256').hexdigest()
+            report['selected_sha256'] = selected_sha256
         (result/'index.json').write_text(json.dumps(report, indent=2)+'\n')
         result.rename(output)
     print(json.dumps(dict(status='pass', files=len(files), sha256=digest)))

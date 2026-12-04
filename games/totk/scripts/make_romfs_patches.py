@@ -23,12 +23,12 @@ version 110), whose wait (EventWaitUpdate) the pause does not freeze. Their RomF
 is made and verified there too; 1.2.1 even opens that file when Link dies (the overlay line shows in the log), but runs the
 110 flow: with overlays off (TOTK_ROMFS_PATCHES=0) its retry after a fall death reloads normally (2026-10-19).
 
-Input: the IVFC-verified local RomFS image (extracted/v0/romfs). Output: extracted/v0/romfs-patches/<path> and
+Input: an IVFC-verified RomFS image or the selected files from the streaming extractor. Output: extracted/v0/romfs-patches/<path> and
 manifest.tsv (path, size, SHA-256 of the overlay, SHA-256 of the original). Game content stays in the ignored folder.
 """
 import argparse, hashlib, json, struct, sys
 from pathlib import Path
-import compression.zstd as zstd
+from romfs_assets import open_romfs_assets
 
 root = Path(__file__).resolve().parents[1]
 
@@ -102,29 +102,43 @@ def patch_capture(blarc, members, frame):
     return patched
 
 
-def main():
+DICTIONARY_PACK = 'Pack/ZsDic.pack.zs'
+FLOW = 'Event/EventFlow/DmF_SY_GameOver.bfevfl.zs'
+FLOW_SHA256 = 'c59975494fb30063b7a339fd66bbde8b456b11c73a5b4332bc070d63ece66b7d'
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir', type=Path, default=root / 'extracted/v0/romfs-patches')
     parser.add_argument('--capture-frame', type=float, default=0.0)
     parser.add_argument('--version', choices=('v0','v121','v143'), default='v0')
     parser.add_argument('--aspect', type=str.lower, help='<width>x<height> of a canvas wider (scripts/ultrawide_layout.py) or taller (scripts/tall_layout.py, 16:10) than 16:9: also lay the UI out for it; default output romfs-patches-<width>x<height> (-center with --hud center)')
     parser.add_argument('--hud', choices=('corner', 'center'), default='corner', help='with --aspect: the HUD in the screen corners or in the middle 16:9')
-    args = parser.parse_args()
+    parser.add_argument('--romfs', type=Path, help='verified RomFS image or selected-files directory')
+    parser.add_argument('--print-selection', action='store_true', help='write the exact JSON selection for extract_update_romfs.py')
+    args = parser.parse_args(argv)
     version = args.version
     if args.output_dir == root / 'extracted/v0/romfs-patches': args.output_dir = root / (f'extracted/{version}/romfs-patches' + (f'-{args.aspect}' + ('-center' if args.hud == 'center' else '') if args.aspect else ''))
-    assert 0 <= args.capture_frame <= 0.5
-    manifest = json.loads((root / f'extracted/{version}/romfs/index.json').read_text())
-    assert manifest['status'] == 'pass'
-    files = {f['path']: f for f in manifest['files']}
-    out_dir = args.output_dir
-    ARCHIVE = common_archive(version)
+    archive = common_archive(version)
+    if args.print_selection:
+        print(json.dumps([DICTIONARY_PACK, archive, FLOW]))
+        return
 
-    with (root / f'extracted/{version}/romfs/romfs.bin').open('rb') as image:
-        def read(path): f = files[path]; image.seek(f['offset']); b = image.read(f['size']); assert len(b) == f['size']; return b
-        dictionaries = {}
-        for name, (lo, hi) in sarc_members(pack := zstd.decompress(read('Pack/ZsDic.pack.zs'))).items():
-            d = zstd.ZstdDict(pack[lo:hi]); dictionaries[d.dict_id] = d
-        raw = read(ARCHIVE)
+    import compression.zstd as zstd
+
+    assert 0 <= args.capture_frame <= 0.5
+    out_dir = args.output_dir
+    romfs = args.romfs or root / f'extracted/{version}/romfs'
+    with open_romfs_assets(romfs) as read:
+        dictionary_pack = read(DICTIONARY_PACK)
+        raw = read(archive)
+        flow_raw = read(FLOW)
+
+    dictionaries = {}
+    pack = zstd.decompress(dictionary_pack)
+    for lo, hi in sarc_members(pack).values():
+        dictionary = zstd.ZstdDict(pack[lo:hi])
+        dictionaries[dictionary.dict_id] = dictionary
     info = zstd.get_frame_info(raw); dictionary = dictionaries[info.dictionary_id]
     blarc = bytearray(zstd.decompress(raw, zstd_dict=dictionary)); assert len(blarc) == info.decompressed_size
     members = sarc_members(blarc)
@@ -144,19 +158,16 @@ def main():
     assert diff and all(any(lo <= i < hi for lo, hi in (members[m] for m in [*MEMBERS, *layout])) for i in diff), diff[:20]
     data = zstd.compress(bytes(blarc), level=19, zstd_dict=dictionary)
     assert zstd.get_frame_info(data).dictionary_id == info.dictionary_id and zstd.get_frame_info(data).decompressed_size == len(blarc)
-    target = out_dir / ARCHIVE; target.parent.mkdir(parents=True, exist_ok=True); target.write_bytes(data)
-    lines = ['\t'.join([ARCHIVE, str(len(data)), hashlib.sha256(data).hexdigest(), hashlib.sha256(raw).hexdigest()])]
-    print(json.dumps(dict(status='pass', path=ARCHIVE, members=patched, frame=f'1.0 -> {args.capture_frame}', ultrawide_layout=dict(aspect=args.aspect, hud=args.hud, members=len(layout)) if args.aspect else None, size=len(data), changed_bytes=len(diff))))
+    target = out_dir / archive; target.parent.mkdir(parents=True, exist_ok=True); target.write_bytes(data)
+    lines = ['\t'.join([archive, str(len(data)), hashlib.sha256(data).hexdigest(), hashlib.sha256(raw).hexdigest()])]
+    print(json.dumps(dict(status='pass', path=archive, members=patched, frame=f'1.0 -> {args.capture_frame}', ultrawide_layout=dict(aspect=args.aspect, hud=args.hud, members=len(layout)) if args.aspect else None, size=len(data), changed_bytes=len(diff))))
 
     # The game over flow: Event14 (EventTriggerPauseMgrRequestPause GameOverPause) ends its branch instead of going on to
     # Event25 (EventWait, Frames 1). BFEVFL events are 0x28 bytes from 0x1f0 (name ref at +0, type at +8, next at +0xa);
     # the original's SHA-256 pins the layout these offsets come from.
     # v121 and v143 additionally have DmF_SY_GameOver.110 with EventWaitUpdate instead of EventWait.
     # Preserve that updated flow; this guarded patch only covers the retained original file.
-    FLOW = 'Event/EventFlow/DmF_SY_GameOver.bfevfl.zs'
-    FLOW_SHA256 = 'c59975494fb30063b7a339fd66bbde8b456b11c73a5b4332bc070d63ece66b7d'
-    with (root / f'extracted/{version}/romfs/romfs.bin').open('rb') as image:
-        f = files[FLOW]; image.seek(f['offset']); raw = image.read(f['size']); assert len(raw) == f['size']
+    raw = flow_raw
     info = zstd.get_frame_info(raw); dictionary = dictionaries[info.dictionary_id]
     flow = bytearray(zstd.decompress(raw, zstd_dict=dictionary))
     assert hashlib.sha256(flow).hexdigest() == FLOW_SHA256, 'DmF_SY_GameOver.bfevfl is not the analysed v1.0.0 file'
