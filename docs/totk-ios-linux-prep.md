@@ -33,5 +33,21 @@ their header matches, even when they eventually contain no shaders. The
 actual retained size and time are unknown until measured with an authorized
 input. Local split 7z volumes must already be accessible to this extractor.
 This draft supplies neither a remote authenticated split-volume reader nor
-a verified Linux shader translator. The phone still needs the separate
-complete runtime RomFS.
+the separate complete runtime RomFS the phone needs.
+
+## Linux shader translation
+
+Build the pinned vendored service with a local .NET 10 SDK and the pinned
+SPIRV-Cross sources with a C++ compiler:
+
+```sh
+python3 games/totk/tools/totk_xlate/publish_linux.py "$LINUX_TOOLS" --dotnet "$DOTNET"
+```
+
+The tool runs a synthetic compute-shader smoke test before publishing its
+local tool directory. Use its `totk_xlate` and `spirv-cross` as the two inputs
+to `prepare_shader_seed.py`. The managed service and supported process-mode
+SPIRV-Cross invocation are used for off-device preparation. The iOS target
+still links its existing NativeAOT implementation. The outputs here are
+Metal source and reflection. Apple Metal compilation and iOS linking stay
+in the protected macOS draft workflow.
