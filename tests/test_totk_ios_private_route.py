@@ -91,7 +91,7 @@ class PrivateRouteTest(unittest.TestCase):
         self.fixture()
         self.work.joinpath("logs").mkdir()
 
-        def export(command, *, cwd, env, **kwargs):
+        def export(command, work, phase, budget, *, cwd, env, **kwargs):
             self.assertEqual(command, [cwd / "build/totk-native-v143", route.location(self.work, route.REWRITTEN), "export-ios"])
             self.assertEqual(env["TOTK_GAME_DATA"], str(route.location(self.work, route.DATA)))
             self.assertEqual(env["TOTK_RENDER_RES"], "1280x720")
@@ -102,7 +102,7 @@ class PrivateRouteTest(unittest.TestCase):
                     self.write(route.EXPORTS + f"{module}.{segment}")
 
         with patch.dict(route.os.environ, {"TOTK_INSTALLATION_TOKEN": "fixture", "TOTK_ROMFS": "/ignored/image"}):
-            with patch.object(route.subprocess, "run", side_effect=export) as run:
+            with patch.object(route, "guarded_run", side_effect=export) as run:
                 route.export_ios(self.work)
                 run.assert_called_once()
         manifest = route.location(self.work, route.EXPORTS + "export-manifest.json")
@@ -128,7 +128,7 @@ class PrivateRouteTest(unittest.TestCase):
             self.assertEqual(request.call_count, 1)
 
     def test_prepare_requires_separate_single_asset_and_disk_floor(self):
-        disk = Mock(free=route.MIN_FREE)
+        disk = Mock(free=route.START_RESERVE)
         with patch.object(route.shutil, "disk_usage", return_value=disk), patch.object(route, "api") as api:
             with self.assertRaisesRegex(ValueError, "pinned prepared release"):
                 route.prepare(self.work, "fake", 1, route.RAW_RELEASE, "0" * 64)
@@ -143,14 +143,14 @@ class PrivateRouteTest(unittest.TestCase):
                     route.prepare(self.work, "fake", 1, 42, "0" * 64)
                 download.assert_not_called()
             disk.free -= 1
-            with self.assertRaisesRegex(ValueError, "space"):
+            with self.assertRaisesRegex(ValueError, "available bytes"):
                 route.prepare(self.work, "fake", 1, 42, "0" * 64)
             self.assertEqual(api.call_count, 3)
 
     def test_delivery_is_draft_only_and_deletes_own_draft_on_upload_failure(self):
         self.write("ipa-verified")
         self.write("output/TOTK.ipa")
-        self.write("output/TOTK-shader-seed/test.metal")
+        self.write("output/TOTK-shader-seed.tar.gz")
         records = [
             {"full_name": route.OUTPUT, "id": 2, "private": True},
             {"id": 69, "draft": True}, None,

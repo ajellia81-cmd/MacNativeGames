@@ -5,13 +5,18 @@ import hashlib
 import http.client
 import json
 import os
+import plistlib
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
+import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 from urllib.parse import urlencode, urlsplit
 
 PIN = "c133d1fff0df8e980abd2fd00b44c62532f3c64f"
@@ -24,7 +29,11 @@ DISPLAY_NAME = "젤다의 전설 티어스 오브 더 킹덤"
 ICON_SHA = "45130d5b99b50f53e63a22702ad8b86364850c6e067c9bc7db9743b88e0fcbc2"
 ASSET_LIMIT = 2 * 1024**3
 EXPANDED_LIMIT = 8 * 1024**3
-MIN_FREE = 60 * 1024**3
+PRIVATE_MIN_FREE = 60 * 1024**3
+MIB = 1024**2
+START_RESERVE = 512 * MIB
+STOP_RESERVE = 256 * MIB
+PAGE = 16 * 1024
 CHUNK = 1024**2
 API = "api.github.com"
 UPLOADS = "uploads.github.com"
@@ -104,23 +113,129 @@ def verify_staged(work, names):
     require({"main", "sdk"} <= names_by_suffix[0] == names_by_suffix[1], "incomplete rewritten module pairs")
 
 
-def unpack(archive, work):
+class SpaceError(ValueError):
+    """A diagnostic containing only a phase label and byte counts."""
+
+
+def require_space(work, phase, additional, *, report=False):
+    need = additional + START_RESERVE
+    free = shutil.disk_usage(work).free
+    if free < need:
+        raise SpaceError(f"{phase}: requires {need} available bytes, measured {free}")
+    if report:
+        print(f"{phase}: required {need}, available {free} bytes", flush=True)
+
+
+def allocated(size, block):
+    # Round data allocation up and reserve a metadata block per entry.
+    return ((size + block - 1) // block + 1) * block
+
+
+def allocation_unit(work):
+    return max(4096, os.statvfs(work).f_frsize)
+
+
+def bounded_files(root):
+    require(root.is_dir() and not root.is_symlink(), "missing regular output directory")
+    for path in sorted(root.rglob("*")):
+        file_type = path.lstat().st_mode
+        require(stat.S_ISREG(file_type) or stat.S_ISDIR(file_type), "unsafe output member")
+        yield path
+
+
+def copy_space(root, work):
+    block = allocation_unit(work)
+    return block + sum(allocated(path.stat().st_size if path.is_file() else 0, block)
+                       for path in bounded_files(root))
+
+
+def public_budgets():
+    values = {}
+    for stage in ("METAL", "XCODE"):
+        raw = os.environ.get(f"TOTK_PUBLIC_{stage}_BYTES", "")
+        if not re.fullmatch(r"[1-9][0-9]{0,13}", raw):
+            raise SpaceError(f"{stage}: missing reviewed public-work byte ceiling")
+        values[stage] = int(raw)
+    return values
+
+
+def guarded_run(command, work, phase, budget, *, cwd, env, log):
+    require_space(work, phase, budget, report=True)
+    before = shutil.disk_usage(work).free
+    # Preserve headroom if unrelated disk users or the compiler consume more
+    # than expected. This is a sampling guard, not a filesystem quota.
+    stop_at = max(STOP_RESERVE, before - budget)
+    lowest = before
+    with log.open("xb") as stream:
+        with subprocess.Popen(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                              start_new_session=True) as child:
+            try:
+                while True:
+                    lowest = min(lowest, shutil.disk_usage(work).free)
+                    if lowest < stop_at:
+                        raise SpaceError(f"{phase}: exceeded the byte ceiling or free-space floor")
+                    try:
+                        result = child.wait(timeout=0.25)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    lowest = min(lowest, shutil.disk_usage(work).free)
+                    if lowest < stop_at:
+                        raise SpaceError(f"{phase}: exceeded the byte ceiling or free-space floor")
+                    if result:
+                        raise subprocess.CalledProcessError(result, command)
+                    print(f"{phase}: sampled additional peak {before - lowest} bytes", flush=True)
+                    return
+            except BaseException:
+                if child.poll() is None:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    child.wait()
+                raise
+
+
+def archive_items(source):
     names = set()
     total = 0
+    for member in source:
+        name = member.name
+        require(member.type == tarfile.REGTYPE and not member.sparse and allowed(name), "blocked archive member")
+        require(name not in names and len(names) < 250_000, "duplicate or excessive archive members")
+        require(0 <= member.size < ASSET_LIMIT, "invalid prepared member size")
+        total += member.size
+        require(total <= EXPANDED_LIMIT, "prepared archive is too large")
+        names.add(name)
+        yield member
+
+
+def unpack(archive, work):
+    block = allocation_unit(work)
     with tarfile.open(archive, "r|gz") as source:
-        for member in source:
-            name = member.name
-            require(member.type == tarfile.REGTYPE and not member.sparse and allowed(name), "blocked archive member")
-            require(name not in names and len(names) < 250_000, "duplicate or excessive archive members")
-            total += member.size
-            require(0 <= member.size < ASSET_LIMIT and total <= EXPANDED_LIMIT, "prepared archive is too large")
-            target = location(work, name)
+        sizes = {member.name: member.size for member in archive_items(source)}
+    directories = {parent for name in sizes for parent in location(work, name).parents
+                   if parent.is_relative_to(work) and not parent.exists()}
+    expansion = len(directories) * block + sum(allocated(size, block) for size in sizes.values())
+    require_space(work, "Archive expansion alongside the verified download", expansion, report=True)
+    with tarfile.open(archive, "r|gz") as source:
+        for member in archive_items(source):
+            target = location(work, member.name)
             require(target.resolve().is_relative_to(work.resolve()), "unsafe staging target")
             target.parent.mkdir(parents=True, exist_ok=True)
+            require_space(work, "Archive member write", allocated(member.size, block))
             with source.extractfile(member) as entry, target.open("xb") as output:
                 shutil.copyfileobj(entry, output, CHUNK)
-            names.add(name)
-    verify_staged(work, names)
+    verify_staged(work, sizes.keys())
+
+
+def export_space(work):
+    # Each module emits text and patch sections of its verified file, plus
+    # two Apple-page round-ups. Account for the files and the manifest.
+    block = allocation_unit(work)
+    modules = list(location(work, REWRITTEN).glob("*.patched.bin"))
+    return 3 * block + sum(allocated(module.stat().st_size + 2 * PAGE, block) + 2 * block
+                           for module in modules)
+
 
 
 def connection(host, method, endpoint, headers, body=None):
@@ -191,7 +306,7 @@ def download(token, asset, expected_size, expected_digest, output):
 
 def prepare(work, token, repo_id, release_id, digest):
     require(release_id > 0 and release_id != RAW_RELEASE and HEX.fullmatch(digest), "expected a pinned prepared release")
-    require(shutil.disk_usage(work).free >= MIN_FREE, "insufficient space before staging")
+    require_space(work, "Before reading the prepared attachment metadata", 0)
     verify_repository(token, INPUT, repo_id)
     endpoint = f"/repos/{INPUT}/releases/{release_id}"
     release = api(token, "GET", endpoint, 200)
@@ -203,12 +318,13 @@ def prepare(work, token, repo_id, release_id, digest):
     require(type(asset.get("id")) is int and asset["id"] > 0, "invalid prepared asset ID")
     require(type(asset.get("size")) is int and 0 < asset["size"] < ASSET_LIMIT, "invalid prepared asset size")
     archive = work / ASSET
+    require_space(work, "Prepared archive download", allocated(asset["size"], allocation_unit(work)), report=True)
     try:
         download(token, asset["id"], asset["size"], digest, archive)
         unpack(archive, work)
     finally:
         archive.unlink(missing_ok=True)
-    require(shutil.disk_usage(work).free >= MIN_FREE, "insufficient space after staging")
+    require_space(work, "After removing the prepared archive", export_space(work), report=True)
 
 
 def upstream(port):
@@ -220,6 +336,14 @@ def upstream(port):
 
 
 def setup(work, port):
+    limits = public_budgets()
+    require(work.stat().st_dev == port.stat().st_dev, "expected a single measured public build volume")
+    require_space(work, "Public tool preparation", 0, report=True)
+    temp = work / "tmp"
+    temp.mkdir()
+    # Keep every temporary path controlled by this workflow on the measured
+    # volume and out of shared tool caches.
+    os.environ["TMPDIR"] = str(temp)
     src = upstream(port)
     logs = work / "logs"
     logs.mkdir(exist_ok=True)
@@ -234,6 +358,8 @@ def setup(work, port):
     src.run(["make", f"-j{os.cpu_count() or 4}", "build/totk-native-v143"],
             logs / "export-host.log", cwd=tree, env=os.environ.copy())
     (work / "tools-path").write_text(str(tools) + "\n")
+    require_space(work, "After public tool preparation", max(limits.values()), report=True)
+    (work / "public-workspace-ready").touch(exist_ok=False)
 
 
 def asset_size(path):
@@ -267,15 +393,7 @@ def deliver(work, token, repo_id, run_id):
     endpoint = f"/repos/{OUTPUT}/releases"
     output = work / "output"
     ipa = output / "TOTK.ipa"
-    seed_root = output / "TOTK-shader-seed"
-    asset_size(ipa)
-    require(seed_root.is_dir() and not seed_root.is_symlink(), "missing external shader seed")
     seed = output / "TOTK-shader-seed.tar.gz"
-    with tarfile.open(seed, "x:gz") as archive:
-        for file in sorted(seed_root.rglob("*")):
-            require(not file.is_symlink(), "unsafe shader output")
-            if file.is_file():
-                archive.add(file, arcname=file.relative_to(output), recursive=False)
     checksums = output / "SHA256SUMS.txt"
     checksums.write_text("".join(f"{sha(file)}  {file.name}\n" for file in (ipa, seed)), encoding="ascii")
     for file in (ipa, seed, checksums):
@@ -313,6 +431,8 @@ def export_ios(work):
     host = tree / "build/totk-native-v143"
     rewritten = location(work, REWRITTEN)
     exports = location(work, EXPORTS)
+    budget = export_space(work)
+    require_space(work, "Device code export", budget)
     exports.mkdir()
     # The loader reads tables and rewritten modules, patches and exports
     # them, then returns before boot or RomFS access. Do not give it tokens,
@@ -322,11 +442,164 @@ def export_ios(work):
         TOTK_GAME_DATA=str(location(work, DATA)),
         TOTK_EXPORT_IOS=str(exports),
         TOTK_RENDER_RES="1280x720",
+        TMPDIR=str(work / "tmp"),
     )
-    with (work / "logs" / "export-ios.log").open("xb") as log:
-        subprocess.run([host, rewritten, "export-ios"], cwd=tree, env=environment,
-                       stdout=log, stderr=subprocess.STDOUT, check=True)
+    guarded_run([host, rewritten, "export-ios"], work, "Device code export", budget,
+                cwd=tree, env=environment, log=work / "logs" / "export-ios.log")
     make_manifest(work)
+
+
+def build_environment(work, port):
+    env = os.environ.copy()
+    env.update(MNG_REPO=str(port), MNG_DEPS_CACHE=str(work / "deps-cache"), TMPDIR=str(work / "tmp"))
+    tools = (work / "tools-path").read_text().strip()
+    env["PATH"] = tools + os.pathsep + env["PATH"]
+    return env
+
+
+def compile_metal(work, port):
+    tree = work / "source-work" / "totk"
+    source = location(work, SEED)
+    generated = tree / "ios/Gen/totk/shader-seed"
+    budget = public_budgets()["METAL"]
+    require_space(work, "Metal source copy and compiler scratch", copy_space(source, work) + budget, report=True)
+    shutil.copytree(source, generated)
+    guarded_run([tree / ".venv/bin/python", port / "games/totk/ios/tools/compile_seed.py", generated, "iphoneos"],
+                work, "Metal compiler scratch", budget, cwd=tree, env=build_environment(work, port),
+                log=work / "logs" / "iphoneos-shaders.log")
+    manifest = generated / "seed-manifest.json"
+    record = json.loads(manifest.read_text())
+    record.update(ios_source_manifest_sha256=sha(source / "seed-manifest.json"), ios_sdk="iphoneos")
+    manifest.write_text(json.dumps(record, indent=2) + "\n")
+    # This is a cold runner. The pinned build's seed_reusable sees the
+    # compiled seed and compiler flags, so the cache can go before Xcode.
+    shutil.rmtree(generated.with_name(generated.name + ".ios-metallibs"), ignore_errors=True)
+    require(not generated.with_name(generated.name + ".ios-metallibs").exists(), "Metal cache cleanup failed")
+
+
+def require_reusable_seed(port, source, generated):
+    sys.path.insert(0, str(port / "games/totk/ios/tools"))
+    try:
+        from build_ipa import seed_reusable
+        manifest = source / "seed-manifest.json"
+        inputs = json.loads(manifest.read_text())["files"]
+        require(seed_reusable(generated, sha(manifest), inputs, "iphoneos"),
+                "prepared Metal seed would be rebuilt during the Xcode phase")
+    finally:
+        sys.path.pop(0)
+
+
+def link_app(work, port):
+    tree = work / "source-work" / "totk"
+    generated = tree / "ios/Gen/totk/shader-seed"
+    require_reusable_seed(port, location(work, SEED), generated)
+    output = work / "output"
+    output.mkdir()
+    exports = location(work, EXPORTS)
+    digest = location(work, "export-manifest.sha256").read_text().strip()
+    require(HEX.fullmatch(digest), "missing valid export manifest hash")
+    for lib in ("libtotk_xlate_bootstrap.o", "libtotk_xlate.a", "libtotk_spirv_cross.a"):
+        require((tree / "build/ios-xlate" / lib).is_file(), "missing iOS translator library")
+    require(sha(location(work, ICON)) == ICON_SHA, "wrong approved icon digest")
+    resources = sum(copy_space(location(work, prefix), work) for prefix in (DATA, ROMFS, PATCH, PATCH + "-out", FONTS))
+    budget = (public_budgets()["XCODE"] + copy_space(generated, work) + resources)
+    guarded_run([tree / ".venv/bin/python", port / "games/totk/ios/tools/build_ipa.py",
+                 "--tree", tree, "--out", output / "TOTK.app", "--logs", work / "logs",
+                 "--version", "v143", "--platform", "ios", "--image-outside", "--device-gpu", "none",
+                 "--exported-text", exports, "--exported-text-manifest-sha256", digest,
+                 "--app-name", DISPLAY_NAME, "--bundle-id", "org.macnativegames.totk"],
+                work, "Xcode scratch, app resource and compiled seed copies", budget,
+                cwd=tree, env=build_environment(work, port), log=work / "logs" / "public-link.log")
+
+
+def verify_app(app):
+    info = plistlib.loads((app / "Info.plist").read_bytes())
+    require((info.get("CFBundleDisplayName"), info.get("CFBundleIdentifier"), info.get("CFBundleExecutable")) ==
+            (DISPLAY_NAME, "org.macnativegames.totk", "TOTK"), "unexpected app identity")
+    executable = app / "TOTK"
+    with executable.open("rb") as stream:
+        magic, cpu, _, kind = struct.unpack("<4I", stream.read(16))
+    require((magic, cpu, kind) == (0xfeedfacf, 0x0100000c, 2), "expected ARM64 Mach-O executable")
+    payload = subprocess.check_output(["xcrun", "vtool", "-show-build", executable], text=True)
+    require([line.split()[-1] for line in payload.splitlines() if line.strip().startswith("platform ")] ==
+            ["IOS"], "expected an iOS device binary")
+
+
+def zip_entries(app):
+    for path in bounded_files(app):
+        name = path.relative_to(app)
+        require(not any(part.lower().endswith((".keys", ".xci", ".nsp", ".nca")) or
+                        part.lower().startswith("romfs.bin") for part in name.parts), "excluded data in IPA")
+        yield path, (PurePosixPath("Payload/TOTK.app") / name).as_posix()
+
+
+def zip_space(entries):
+    # Store-only ZIP: no compressed temporary. Include local and central
+    # records, filename copies, ZIP64 fields and trailing directory records.
+    return 1024 + sum((path.stat().st_size if path.is_file() else 0) +
+                      2 * len(name.encode("utf-8")) + 256 for path, name in entries)
+
+
+def write_ipa(work, app, ipa):
+    entries = list(zip_entries(app))
+    estimate = zip_space(entries)
+    if estimate >= ASSET_LIMIT:
+        raise SpaceError("IPA size bound approaches the single-asset limit; review private delivery before building")
+    require_space(work, "Staged app plus IPA", allocated(estimate, allocation_unit(work)), report=True)
+    with zipfile.ZipFile(ipa, "x", compression=zipfile.ZIP_STORED) as archive:
+        for path, name in entries:
+            archive.write(path, name)
+    asset_size(ipa)
+    with zipfile.ZipFile(ipa) as archive:
+        require(archive.testzip() is None, "corrupt IPA")
+    shutil.rmtree(app)
+
+
+class LimitedWriter:
+    def __init__(self, output):
+        self.output = output
+        self.count = 0
+
+    def write(self, data):
+        if self.count + len(data) >= ASSET_LIMIT:
+            raise SpaceError("Shader archive exceeds the single-asset limit; review private multipart delivery")
+        written = self.output.write(data)
+        self.count += written
+        return written
+
+
+def write_seed_archive(work, seed_root, target):
+    files = [file for file in bounded_files(seed_root) if file.is_file()]
+    # USTAR has one header and at most 511 bytes of padding per file.
+    # This is above the zlib deflate bound and the tar end/record padding.
+    tar_bound = 20_480 + sum(((file.stat().st_size + 511) // 512 + 1) * 512 for file in files)
+    gzip_bound = tar_bound + (tar_bound >> 10) + 1024
+    require_space(work, "IPA plus expanded and archived shader seed",
+                  allocated(min(gzip_bound, ASSET_LIMIT), allocation_unit(work)), report=True)
+    with target.open("xb") as raw:
+        with tarfile.open(fileobj=LimitedWriter(raw), mode="w|gz", format=tarfile.USTAR_FORMAT) as archive:
+            for file in files:
+                archive.add(file, arcname=file.relative_to(seed_root.parent), recursive=False)
+    asset_size(target)
+    shutil.rmtree(seed_root)
+
+
+def package(work):
+    require((work / "public-workspace-ready").is_file(), "expected a disposable public workspace")
+    output = work / "output"
+    app = output / "TOTK.app"
+    seed_root = output / "TOTK-shader-seed"
+    require(app.is_dir() and not app.is_symlink() and seed_root.is_dir(), "expected app and external shader seed")
+    verify_app(app)
+    # The app and external seed have independent paths under output. Wait
+    # for cleanup to finish before using the actual free-space measurement.
+    for directory in ("source-work", "exported-text", "deps-cache", "logs", "tmp"):
+        path = work / directory
+        if path.exists():
+            shutil.rmtree(path)
+    write_ipa(work, app, output / "TOTK.ipa")
+    write_seed_archive(work, seed_root, output / "TOTK-shader-seed.tar.gz")
+    (work / "ipa-verified").touch(exist_ok=False)
 
 
 def collect(work):
@@ -363,6 +636,8 @@ def pack(work, output):
                 entry.mode = 0o600
                 with source.open("rb") as body:
                     archive.addfile(entry, body)
+        if candidate.stat().st_size >= ASSET_LIMIT:
+            raise SpaceError("Prepared bundle requires private multipart staging")
         asset_size(candidate)
         os.link(candidate, output)
     return sha(output)
@@ -373,7 +648,7 @@ def produce(args):
     require(sha(args.icon) == ICON_SHA, "wrong approved icon")
     work = args.work
     require(not (work / "source-work").exists() and not (work / "exported-text").exists(), "producer work must be fresh")
-    require(shutil.disk_usage(work).free >= MIN_FREE, "insufficient private work volume space")
+    require(shutil.disk_usage(work).free >= PRIVATE_MIN_FREE, "insufficient private work volume space")
     src = upstream(args.port)
     logs = work / "logs"
     logs.mkdir(exist_ok=True)
@@ -407,10 +682,10 @@ def pack_prepared(work, icon, output):
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("setup", "prepare", "export", "deliver", "produce", "pack"):
+    for name in ("setup", "prepare", "export", "metal", "link", "package", "deliver", "produce", "pack"):
         sub = commands.add_parser(name)
         sub.add_argument("work", type=lambda p: Path(p).resolve())
-        if name in ("setup", "produce"):
+        if name in ("setup", "metal", "link", "produce"):
             sub.add_argument("port", type=lambda p: Path(p).resolve())
         if name in ("produce", "pack"):
             options = ("base", "update", "keys", "firmware", "icon", "output") if name == "produce" else ("icon", "output")
@@ -423,6 +698,12 @@ def main():
         setup(args.work, args.port)
     elif args.command == "export":
         export_ios(args.work)
+    elif args.command == "metal":
+        compile_metal(args.work, args.port)
+    elif args.command == "link":
+        link_app(args.work, args.port)
+    elif args.command == "package":
+        package(args.work)
     elif args.command in ("produce", "pack"):
         require("GITHUB_ACTIONS" not in os.environ, "producer must stay outside GitHub Actions")
         if args.command == "produce":
@@ -441,6 +722,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except SpaceError as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)
     except Exception:
         print("Private route step failed.", file=sys.stderr)
         sys.exit(1)

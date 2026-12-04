@@ -66,11 +66,48 @@ This split has not been run on real assets or Apple Silicon.
 
 The runner only accepts a separate prepared draft in the existing private input
 repository with one fixed-name attachment. It requires the draft ID and
-archive SHA-256 from the protected environment, rejects the raw draft ID,
-bounds download and extraction, and checks the 60 GiB floor again after
-staging. The archive and each delivery asset are limited to less than 2 GiB.
-Actual compressed size, unpacked size, Xcode/Metal duration and delivery time
-have not been measured with real inputs.
+archive SHA-256 from the protected environment and rejects the raw draft ID.
+
+### Public disk budget
+
+GitHub lists 14 GB SSD for its standard public macOS ARM64 runner. This is the
+hardware specification. Each check below measures available bytes on the live
+work volume with that phase's existing files in place. The private producer's
+60 GiB rule is still applied to the raw-data path.
+
+| Phase | Maximum simultaneous working set accounted for |
+| --- | --- |
+| Download and expand | Public tools, verified gzip and allocation-rounded extracted files. The gzip is removed synchronously before export. Extraction checks the exact allowed tar inventory before writing. |
+| Export | Staged tree plus rewritten-module bytes and up to two Apple page round-ups per module for its two export sections, including file and manifest allocation. |
+| Metal | Staged tree and exports, plus one rounded shader-source copy and the reviewed compiler scratch byte ceiling. Scratch covers AIR, metallibs, cache aliases/copies and temporary files. The compiler cache is removed at completion. |
+| Xcode link | The resident compiled seed and staged data, one extra compiled seed copy, one game-resource copy and the reviewed Xcode scratch byte ceiling. The ceiling covers dependency builds, generated files, logs, DerivedData, the linked product and its app copy. APFS clone savings are excluded from the reservations. |
+| IPA package | Verified app and external compiled seed plus the store-only IPA bound, including ZIP directory and entry overhead. The Mach-O is checked in the app in place. The build tree, caches and exports are removed before packaging, and the app is removed after ZIP integrity verification. |
+| Shader archive and delivery | The IPA, external seed and bounded gzip output. The expanded seed is removed before private delivery. Upload does not create another file copy. |
+
+The guard keeps a 512 MiB start reserve above each computed requirement.
+The export, Metal and Xcode subprocesses sample volume free bytes every
+250 ms, stop their process group if growth exceeds the phase reservation
+or free bytes fall below the emergency 256 MiB floor, and report only byte
+counts and phase names. Sampling is not a kernel quota. Use reviewed byte
+ceilings for the unbounded tool outputs in the protected environment
+(`TOTK_PUBLIC_METAL_BYTES` and `TOTK_PUBLIC_XCODE_BYTES`). The draft fails
+before reading the private bundle if these ceilings are unset. There are no
+default estimates for either compiler. The new thresholds have fixture
+coverage only, with no actual build or runner capacity measurement.
+
+### Release attachment size
+
+Keep the prepared bundle, IPA and shader gzip each strictly below 2 GiB.
+The route refuses a larger compressed input, an IPA whose conservative bound
+reaches the limit, or a shader archive that would reach it while writing.
+It creates no draft until the verified delivery files fit. If the measured
+prepared bundle or shader gzip needs multiple private assets, a future split
+route must pin order, sizes, per-part SHA-256 and the combined SHA-256 and
+avoid retaining a second set of the parts on the runner. Splitting alone
+does not lower the expanded-tree or compiler requirement. The first IPA
+delivery assumes one installable attachment, so splitting the IPA would
+also require a verified reassembly path before sideloading. Actual attachment
+sizes and the need for splitting remain unmeasured.
 
 Two installation tokens are scoped to the existing private repositories.
 `TOTK_INPUT_INSTALLATION_TOKEN` has Contents read on the input repository.

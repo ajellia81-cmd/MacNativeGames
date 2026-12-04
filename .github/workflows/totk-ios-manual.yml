@@ -25,6 +25,9 @@ jobs:
     environment: totk-ios-manual
     runs-on: macos-26
     timeout-minutes: 50
+    env:
+      TOTK_PUBLIC_METAL_BYTES: ${{ vars.TOTK_PUBLIC_METAL_BYTES }}
+      TOTK_PUBLIC_XCODE_BYTES: ${{ vars.TOTK_PUBLIC_XCODE_BYTES }}
     steps:
       - name: Check out the reviewed workflow source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -83,7 +86,7 @@ jobs:
         run: |
           umask 077
           python3 scripts/totk-check-installation.py scope
-          if ! bash scripts/totk-ios-private-route.sh prepare "$TOTK_WORK" >/dev/null 2>&1; then
+          if ! bash scripts/totk-ios-private-route.sh prepare "$TOTK_WORK"; then
             printf '%s\n' 'Private input preparation failed.' >&2
             exit 1
           fi
@@ -91,86 +94,20 @@ jobs:
       - name: Export device code from staged modules without credentials
         run: |
           umask 077
-          if ! bash scripts/totk-ios-private-route.sh export "$TOTK_WORK" >/dev/null 2>&1; then
+          if ! bash scripts/totk-ios-private-route.sh export "$TOTK_WORK"; then
             printf '%s\n' 'Private iOS code export failed.' >&2
             exit 1
           fi
 
-      - name: Link and verify the unsigned iOS IPA
-        env:
-          MNG_REPO: ${{ github.workspace }}/port-source
+      - name: Compile Metal and remove the cold-run compiler cache
+        run: bash scripts/totk-ios-private-route.sh metal "$TOTK_WORK" "$GITHUB_WORKSPACE/port-source"
+
+      - name: Link and stage the iOS app
+        run: bash scripts/totk-ios-private-route.sh link "$TOTK_WORK" "$GITHUB_WORKSPACE/port-source"
+
+      - name: Verify the app, free Xcode scratch, and package the IPA
         run: |
-          umask 077
-          export MNG_DEPS_CACHE="$TOTK_WORK/deps-cache"
-          export PATH="$(cat "$TOTK_WORK/tools-path"):$PATH"
-          tree="$TOTK_WORK/source-work/totk"
-          exports="$TOTK_WORK/exported-text"
-          output="$TOTK_WORK/output"
-          mkdir -- "$output"
-          test -s "$tree/build/AppIcon.icns"
-          for lib in libtotk_xlate_bootstrap.o libtotk_xlate.a libtotk_spirv_cross.a; do
-            test -s "$tree/build/ios-xlate/$lib"
-          done
-          test -s "$TOTK_WORK/display-name"
-          test -s "$TOTK_WORK/export-manifest.sha256"
-          display_name="$(cat "$TOTK_WORK/display-name")"
-          digest="$(cat "$TOTK_WORK/export-manifest.sha256")"
-          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
-
-          if ! "$tree/.venv/bin/python" "$MNG_REPO/games/totk/ios/tools/build_ipa.py" \
-            --tree "$tree" --out "$output/TOTK.ipa" --logs "$TOTK_WORK/logs" \
-            --version v143 --platform ios --image-outside --device-gpu none \
-            --exported-text "$exports" --exported-text-manifest-sha256 "$digest" \
-            --app-name "$display_name" --bundle-id org.macnativegames.totk >/dev/null 2>&1; then
-            printf '%s\n' 'Private iOS link or packaging failed.' >&2
-            exit 1
-          fi
-          if ! python3 - "$output/TOTK.ipa" "$TOTK_WORK" "$display_name" <<'PY' >/dev/null 2>&1
-          import pathlib
-          import plistlib
-          import shutil
-          import struct
-          import subprocess
-          import sys
-          import zipfile
-
-          ipa, work, name = sys.argv[1:]
-          with zipfile.ZipFile(ipa) as archive:
-              entries = archive.namelist()
-              if len(entries) != len(set(entries)):
-                  raise ValueError("Duplicate IPA entries")
-              for entry in entries:
-                  parts = entry.lower().split("/")
-                  if entry.startswith("/") or ".." in parts:
-                      raise ValueError("Unexpected IPA path")
-                  if any(p.endswith((".keys", ".xci", ".nsp", ".nca")) or p.startswith("romfs.bin") for p in parts):
-                      raise ValueError("Excluded data in IPA")
-              prefix = "Payload/TOTK.app/"
-              info = plistlib.loads(archive.read(prefix + "Info.plist"))
-              if (info.get("CFBundleDisplayName"), info.get("CFBundleIdentifier"), info.get("CFBundleExecutable")) != (
-                  name, "org.macnativegames.totk", "TOTK"
-              ):
-                  raise ValueError("Unexpected app identity")
-              executable = pathlib.Path(work) / "verify-executable"
-              with archive.open(prefix + "TOTK") as source, executable.open("xb") as target:
-                  header = source.read(16)
-                  magic, cpu, _, filetype = struct.unpack("<4I", header)
-                  if (magic, cpu, filetype) != (0xfeedfacf, 0x0100000c, 2):
-                      raise ValueError("Expected ARM64 Mach-O executable")
-                  target.write(header)
-                  shutil.copyfileobj(source, target)
-              build = subprocess.check_output(["xcrun", "vtool", "-show-build", executable], text=True)
-              if [line.split()[-1] for line in build.splitlines() if line.strip().startswith("platform ")] != ["IOS"]:
-                  raise ValueError("Expected iOS device binary")
-              if archive.testzip() is not None:
-                  raise ValueError("Corrupt IPA")
-          PY
-          then
-            printf '%s\n' 'Private IPA verification failed.' >&2
-            exit 1
-          fi
-          test -d "$output/TOTK-shader-seed"
-          touch "$TOTK_WORK/ipa-verified"
+          bash scripts/totk-ios-private-route.sh package "$TOTK_WORK"
           printf '%s\n' 'Verified unsigned iOS IPA.'
 
       # The delivery token is scoped to the private output repository.
