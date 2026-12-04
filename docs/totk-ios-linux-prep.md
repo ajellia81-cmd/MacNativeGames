@@ -51,3 +51,21 @@ SPIRV-Cross invocation are used for off-device preparation. The iOS target
 still links its existing NativeAOT implementation. The outputs here are
 Metal source and reflection. Apple Metal compilation and iOS linking stay
 in the protected macOS draft workflow.
+
+## Produce the existing private bundle layout
+
+Set the extractor's output to `$PRIVATE_WORK/source-work/totk/extracted/v143/romfs`.
+Its verified directory stays in place while the Linux preparation command
+creates the rewritten modules, verified fonts, overlays, tables and shaders
+around it. The command needs Python 3.14, rsync, the locally built shader tools
+and separately approved local access to the 1.4.3 update, keys and unpacked
+firmware. It has no authenticated remote input or upload operation.
+
+```sh
+python3.14 tools/prepare_totk_ios_linux.py --work "$PRIVATE_WORK" \
+  --update "$UPDATE_NSP" --keys "$KEY_FILE" --firmware "$FIRMWARE_DIR" \
+  --tools "$LINUX_TOOLS"
+```
+
+The finished work tree is the input to the `pack` command in PR #1. Its
+allowlist excludes the retained source assets, logs, firmware and keys.

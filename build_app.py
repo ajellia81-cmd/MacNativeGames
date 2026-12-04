@@ -1359,6 +1359,11 @@ def step_update_data(tree, game, update, keys, logs, *, version, mod=None, nativ
         report = json.loads(index.read_text())
         check(f'{expected["display_version"]} RomFS', report['romfs_sha256'], expected['romfs']['sha256'])
         check(f'{expected["display_version"]} RomFS size', report['romfs_size'], expected['romfs']['size'])
+    step_update_overlays(tree, logs, version=version, mod=mod, native_4k=native_4k, native_5k=native_5k, vr=vr)
+
+
+def step_update_overlays(tree, logs, *, version, mod=None, native_4k=False, native_5k=False, vr=False):
+    """Generate the existing overlay set from a verified image or stream selection."""
     heapdef = mod_heapdef(mod)
     if heapdef:
         say(f'2/4 update: the overlays are built on the mod\'s heap sizes ({heapdef})')
