@@ -24,7 +24,7 @@ jobs:
       vars.TOTK_PRIVATE_ROUTE_READY == 'true'
     environment: totk-ios-manual
     runs-on: macos-26
-    timeout-minutes: 120
+    timeout-minutes: 50
     steps:
       - name: Check out the reviewed workflow source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -55,9 +55,21 @@ jobs:
       # The reviewed adapter must verify the prepared bundle and stage a
       # compatible work tree and Python environment. Raw ROMs and keys stay
       # outside this workflow.
+      # Environment secrets are snapshotted when the job starts. Both tokens
+      # must cover the full job because delivery happens on this same runner.
+      - name: Check the installation token window
+        env:
+          TOTK_INPUT_TOKEN_EXPIRES_AT: ${{ vars.TOTK_INPUT_TOKEN_EXPIRES_AT }}
+          TOTK_DELIVERY_TOKEN_EXPIRES_AT: ${{ vars.TOTK_DELIVERY_TOKEN_EXPIRES_AT }}
+        run: python3 scripts/totk-check-installation.py window
+
       - name: Stage verified private prepared inputs
+        env:
+          TOTK_INSTALLATION_TOKEN: ${{ secrets.TOTK_INPUT_INSTALLATION_TOKEN }}
+          TOTK_EXPECTED_REPOSITORY_ID: ${{ vars.TOTK_INPUT_REPOSITORY_ID }}
         run: |
           umask 077
+          python3 scripts/totk-check-installation.py scope
           if ! bash scripts/totk-ios-private-route.sh prepare "$TOTK_WORK" "$GITHUB_WORKSPACE/port-source" >/dev/null 2>&1; then
             printf '%s\n' 'Private input preparation failed.' >&2
             exit 1
@@ -140,7 +152,12 @@ jobs:
       # Only a separately approved output-only adapter may deliver the result.
       # There is no public artifact or cache.
       - name: Deliver the verified IPA privately
+        env:
+          TOTK_INSTALLATION_TOKEN: ${{ secrets.TOTK_DELIVERY_INSTALLATION_TOKEN }}
+          TOTK_EXPECTED_REPOSITORY_ID: ${{ vars.TOTK_DELIVERY_REPOSITORY_ID }}
         run: |
+          umask 077
+          python3 scripts/totk-check-installation.py scope
           if ! bash scripts/totk-ios-private-route.sh deliver "$TOTK_WORK" >/dev/null 2>&1; then
             printf '%s\n' 'Private IPA delivery failed.' >&2
             exit 1
