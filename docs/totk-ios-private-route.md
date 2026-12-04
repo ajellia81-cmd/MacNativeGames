@@ -30,18 +30,14 @@ and writes the archive SHA-256. Its existing full-image fallback retains the
 verified full RomFS on the private volume for separate device preparation.
 Apple Silicon remains necessary for that fallback's current shader translator.
 
-PR #2 adds a Linux split archive and BKTR path in
-`games/totk/scripts/extract_update_romfs.py`. The script
-`make_romfs_patches.py --version v143 --print-selection` emits the exact three
-paths for the first overlay. Give that JSON to the extractor's
-`--stream-selection` and point `make_romfs_patches.py --romfs` at the resulting
-verified directory. The overlay reads only those authenticated files.
-`prepare_romfs_backend.py` can generate the native index from the verified
-index without storing the image. The output resolution overlay still opens
-the full image to get the heap definition and dictionary pack. The current
-startup shader inventory for TOTK examines every indexed file and its
-translator is the pinned macOS ARM64 NativeAOT executable. A complete Linux
-producer and the full device runtime data are still separate work.
+PR #2 adds a private Linux preparation path. The BKTR reader produces the
+verified index and retains the files needed for both overlays and shader
+discovery. The shader consumer can translate this selection into startup
+Metal sources through the host-only Linux translator. The commands and work
+tree layout are in [the Linux preparation draft](https://github.com/ajellia81-cmd/MacNativeGames/pull/2).
+The Linux path has passed an end-to-end synthetic shader test. Access to the
+actual split volumes under the private disk limit, retained asset size,
+and the complete v1.4.3 production run remain unverified.
 
 The offline `pack` command can compress a complete prepared work tree on Linux
 once those inputs exist. It expects the same `source-work/totk` layout.
