@@ -1,0 +1,37 @@
+# Verified Linux inputs for the TOTK iOS preparation route
+
+Generate the exact RomFS paths requested by both overlay consumers:
+
+```sh
+python3 games/totk/scripts/make_romfs_patches.py --version v143 --print-selection > capture.json
+python3 games/totk/scripts/make_output_res_overlay.py --version v143 --print-selection > heap.json
+python3 -c 'import json; print(json.dumps(sorted(set(json.load(open("capture.json")) + json.load(open("heap.json"))))))' > overlay-selection.json
+```
+
+Pass the combined file as `--stream-selection` to the existing BKTR split
+input command. Optionally pass `--shader-selection games/totk/assets/shader_list.tsv`
+to also retain every shader candidate and shader-list locator source. The
+extractor scans raw file ranges with the same prefixes and embedded marker
+as the ordinary inventory. It still reads and authenticates the complete
+stream. Candidate matching uses one bounded block and a seven-byte carry
+between blocks belonging to the same file. It keeps the order of discovery
+the same downstream by presenting retained files in the same sorted order.
+The index binds the selection to the shader list and records the retained
+byte count. The extractor checks available space before writing any retained
+files. It rejects an unverified stream or an overlapping range layout.
+
+Point each overlay command's `--romfs` argument at the verified directory.
+The same directory is accepted by `prepare_shader_seed.py --romfs` when the
+shader selection was generated with the same shader list. The seed builder
+verifies each retained file before decoding it and uses the original
+inventory and translation code. The full-image path remains available.
+The native runtime index can be generated from the verified index alone.
+
+This path does not write `romfs.bin`. It must still have room for all retained
+files and subsequent shader outputs. Compressed packages are retained when
+their header matches, even when they eventually contain no shaders. The
+actual retained size and time are unknown until measured with an authorized
+input. Local split 7z volumes must already be accessible to this extractor.
+This draft supplies neither a remote authenticated split-volume reader nor
+a verified Linux shader translator. The phone still needs the separate
+complete runtime RomFS.

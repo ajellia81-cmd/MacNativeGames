@@ -14,6 +14,7 @@ them nowhere else), and the control section's own size (0x7d1, at +0x7c8) hashed
 """
 import argparse
 import concurrent.futures
+from contextlib import contextmanager
 import hashlib
 import inspect
 import json
@@ -29,6 +30,9 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from shader_list import ShaderList   # noqa: E402
+from romfs_assets import open_romfs_assets   # noqa: E402
+from romfs_shader_selection import (BNSH as SELECTION_MARKER, MAGICS as SELECTION_MAGICS,   # noqa: E402
+                                    SCHEMA as SELECTION_SCHEMA, locator_root, shader_candidate)
 
 CHAIN = 'totk-native-v9-unverified'
 MIN_SHADERS = 8000
@@ -604,17 +608,10 @@ def inventory(romfs, modules=None, game='totk'):
     index = json.loads((romfs/'index.json').read_text())
     if index.get('status') != 'pass':
         raise ValueError('RomFS has not passed integrity verification')
-    entries = {r['path']: r for r in index['files']}
     folders = GAMES[game]['folders']
     shaders, startup, archives = {}, set(), []
-    with (romfs/'romfs.bin').open('rb') as stream:
-        def read(name):
-            row = entries[name]
-            stream.seek(row['offset'])
-            raw = stream.read(row['size'])
-            if len(raw) != row['size']:
-                raise ValueError('short RomFS shader read')
-            return raw
+    names = shader_input_names(index, game)
+    with open_romfs_assets(romfs) as read:
         decode = decoder(romfs, read, game)
         def visit(name, data, keys, depth=0):
             if data[:4] == b'BAHS':   # agl: the engine's own shaders (title screen, post effects, lighting)
@@ -639,12 +636,12 @@ def inventory(romfs, modules=None, game='totk'):
                     shaders.setdefault(key, (stage, control, code, name))
                     keys.add(key)
                 pos += max(size, 8)
-        for name in sorted(entries):
+        for name in names:
             if folders and not name.startswith(folders):
                 continue
             raw = read(name)
             # Only containers can hold shaders: compressed files, packages and shader archives.
-            if raw[:4] not in (ZSTD, YAZ0, b'SARC', b'FSHA', b'BNSH', b'BAHS') and b'BNSH\0\0\0\0' not in raw:
+            if not shader_candidate(raw[:4], raw):
                 continue
             data = decode(raw)
             keys = set()
@@ -664,9 +661,23 @@ def inventory(romfs, modules=None, game='totk'):
     return index, shaders, startup, archives
 
 
+
+def shader_input_names(index, game):
+    entries = {row['path'] for row in index['files']}
+    if index.get('romfs_layout') != 'selected-files':
+        return sorted(entries)
+    selection = index.get('shader_selection', {})
+    names = selection.get('candidates')
+    if (game != 'totk' or selection.get('schema') != SELECTION_SCHEMA or not isinstance(names, list)
+            or not all(isinstance(name, str) for name in names) or len(names) != len(set(names))
+            or not set(names) <= entries):
+        raise ValueError('RomFS selection has no verified shader inventory input plan')
+    return sorted(names)
+
+
 # What the shader inventory (cached_inventory: its file format, inventory() and everything inventory() calls here) is
 # read with, besides the RomFS and the modules. tests/test_shader_inventory_key.py checks this list against the calls.
-INVENTORY_CODE = ('cached_inventory', 'inventory', 'decoder', 'startup_package', 'bnsh_shaders', 'sharcb_shaders',
+INVENTORY_CODE = ('cached_inventory', 'inventory', 'shader_input_names', 'decoder', 'startup_package', 'bnsh_shaders', 'sharcb_shaders',
                   'bound_control', 'control_key_len', 'sarc', 'yaz0', 'checked', 'digest')
 
 
@@ -674,7 +685,11 @@ def inventory_sha256():
     """The source of INVENTORY_CODE and the constants it reads (the containers' magic numbers, each game's shader
     folders); not each game's list path, which names where the repo is."""
     constants = dict(ZSTD=ZSTD.hex(), YAZ0=YAZ0.hex(), folders={game: GAMES[game]['folders'] for game in sorted(GAMES)})
+    external = (open_romfs_assets, shader_candidate)
+    constants.update(selection_schema=SELECTION_SCHEMA, selection_marker=SELECTION_MARKER.hex(),
+                     selection_magics=[magic.hex() for magic in SELECTION_MAGICS])
     return digest((''.join(inspect.getsource(globals()[name]) for name in INVENTORY_CODE) +
+                   ''.join(inspect.getsource(helper) for helper in external) +
                    json.dumps(constants, sort_keys=True)).encode())
 
 
@@ -703,37 +718,36 @@ def located(locators, read, game='totk'):
     return found
 
 
+@contextmanager
 def source_reader(romfs, modules, game='totk'):
-    """read(source) for locator rows: a RomFS path, each '/' after a package entering it (.zs / Yaz0 decompressed), or
-    module:<name>, a game module's image (rewritten/<version>/<name>.patched.bin). None when it is not there."""
+    """Read exact ROM paths, nested archive members or a rewritten module."""
     index = json.loads((romfs/'index.json').read_text())
-    entries = {r['path']: r for r in index['files']}
-    stream = (romfs/'romfs.bin').open('rb')
-    def raw(name):
-        row = entries[name]; stream.seek(row['offset']); return stream.read(row['size'])
-    decode = decoder(romfs, raw, game)
-    cache = {}
-    def read(source):
-        if source in cache:
-            return cache[source]
-        data = None
-        if source.startswith('module:'):
-            path = Path(modules)/f'{source[7:]}.patched.bin' if modules else None
-            data = path.read_bytes() if path and path.is_file() else None
-        else:
-            parts = source.split('/')
-            for cut in range(len(parts), 0, -1):
-                if '/'.join(parts[:cut]) in entries:
-                    data = decode(raw('/'.join(parts[:cut])))
-                    for member in parts[cut:]:
+    entries = {row['path'] for row in index['files']}
+    with open_romfs_assets(romfs) as raw:
+        decode = decoder(romfs, raw, game)
+        cache = {}
+
+        def read(source):
+            if source in cache:
+                return cache[source]
+            data = None
+            if source.startswith('module:'):
+                path = Path(modules)/f'{source[7:]}.patched.bin' if modules else None
+                data = path.read_bytes() if path and path.is_file() else None
+            else:
+                root, nested = locator_root(source, entries)
+                if root is not None:
+                    data = decode(raw(root))
+                    for member in nested:
                         members = sarc(data) if data[:4] == b'SARC' else {}
                         if member not in members:
-                            data = None; break
+                            data = None
+                            break
                         data = decode(members[member])
-                    break
-        cache[source] = data
-        return data
-    return read
+            cache[source] = data
+            return data
+
+        yield read
 
 
 
@@ -788,12 +802,21 @@ def prepare(romfs, output, translator, spirv_cross, version, shader_list=None, m
     min_shaders = GAMES[game]['min_shaders']
     shared = ShaderList.load(shader_list)
     listed = shared.variants
+    index_path = romfs/'index.json'
+    index = json.loads(index_path.read_text())
+    list_hash = digest(Path(shader_list).read_bytes()) if Path(shader_list).is_file() else None
+    if index.get('romfs_layout') == 'selected-files':
+        shader_input_names(index, game)
+        if list_hash is None or index['shader_selection'].get('shader_list_sha256') != list_hash:
+            raise ValueError('Shader list does not match verified RomFS selection')
     identity = dict(schema=1, chain=CHAIN, version=version, game=game,
-                    source_romfs_sha256=json.loads((romfs/'index.json').read_text())['romfs_sha256'],
+                    source_romfs_sha256=index['romfs_sha256'],
                     translator_code_sha256=code_digest(translator),   # its code, any signature (2026-11-18)
                     spirv_cross_sha256=digest(spirv_cross.read_bytes()),
                     preparation_sha256=digest(Path(__file__).read_bytes()),
-                    shader_list_sha256=digest(Path(shader_list).read_bytes()) if Path(shader_list).is_file() else None)
+                    shader_list_sha256=list_hash)
+    if index.get('romfs_layout') == 'selected-files':
+        identity['selected_index_sha256'] = digest(index_path.read_bytes())
     translator_file = digest(translator.read_bytes())   # what seeds and caches named before; the manifest keeps it too
     old = reusable_seed(output, identity, min_shaders, translator_file=translator_file)
     if old is not None:
@@ -814,6 +837,8 @@ def prepare(romfs, output, translator, spirv_cross, version, shader_list=None, m
     scanned = dict(schema=INVENTORY_SCHEMA, game=game, source_romfs_sha256=identity['source_romfs_sha256'],
                    modules={p.name: digest(p.read_bytes()) for p in sorted(Path(modules).glob('*.patched.bin'))} if modules else {},
                    inventory_sha256=INVENTORY_SHA256)
+    if 'selected_index_sha256' in identity:
+        scanned['selected_index_sha256'] = identity['selected_index_sha256']
     _, shaders, startup, archives = cached_inventory(romfs, modules, game, output.with_name(output.name+'.inventory'), scanned)
     translations = dict(schema=TRANSLATIONS_SCHEMA, chain=CHAIN, translator_code_sha256=identity['translator_code_sha256'],
                         spirv_cross_sha256=identity['spirv_cross_sha256'],
@@ -823,7 +848,8 @@ def prepare(romfs, output, translator, spirv_cross, version, shader_list=None, m
     legacy['translator_sha256'] = translator_file   # a cache named by this very file before 2026-11-18 is this translator's
     folder, common = translations_folder(output.with_name(output.name+'.translations'), translations)
     cache = TranslationCache(folder, translations, shared=common, legacy=legacy)
-    extra = located({where for where in shared.locators if where[0] not in shaders}, source_reader(romfs, modules, game), game)
+    with source_reader(romfs, modules, game) as read:
+        extra = located({where for where in shared.locators if where[0] not in shaders}, read, game)
     shaders.update(extra)
     print(f'{len(extra)} more shaders read where the shared list locates them (agl .sharcb, game module)', flush=True)
     # Shaders with the same translation_input are translated once, as the first of them by key: the others get a .variants

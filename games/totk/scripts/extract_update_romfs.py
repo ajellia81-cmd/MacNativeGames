@@ -22,6 +22,7 @@ from extract_exefs import (load_keys, container_entries, common_tickets, nca_inv
                            program_nca, record_offset, require)
 from extract_romfs import index_romfs
 from romfs_stream import scan, select
+from romfs_shader_selection import DICTIONARY_PACK, SCHEMA, required_locator_files, scan_shader_candidates
 from split_7z_reader import Split7zMember
 
 # Some keys files hold these as 17 bytes: the 16-byte source plus a trailing NUL.
@@ -135,8 +136,9 @@ def pipe_merge(command, environment, log_path, failure_log, read, inherited=()):
 
 
 def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
-          stream_selection=None, expected_size=None, expected_hash=None, base_reader=None):
+          stream_selection=None, expected_size=None, expected_hash=None, base_reader=None, shader_list=None):
     require(not output.exists(), 'Output exists')
+    require(shader_list is None or stream_selection is not None, 'Shader scan requires stream selection')
     if stream_selection is not None:
         require(sys.platform == 'linux', 'Stream merge needs Linux /proc/self/fd')
         require(isinstance(stream_selection, list) and all(isinstance(name, str) for name in stream_selection),
@@ -224,11 +226,22 @@ def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
             lookup = {row['path']: row['size'] for row in files}
             require(len(names) == len(stream_selection) and names <= lookup.keys(),
                     'Duplicate or missing selected file')
-            require(shutil.disk_usage(result).free > sum(lookup[name] for name in names),
-                    'Selected files exceed available space')
+            if shader_list is not None:
+                candidates = stream_pass('shader-merge.log',
+                                          lambda stream: scan_shader_candidates(stream, expected_size, expected_hash, files))
+                names.update(candidates)
+                list_digest = hashlib.sha256(shader_list.read_bytes()).hexdigest()
+                names.update(required_locator_files(shader_list, lookup))
+                require(hashlib.sha256(shader_list.read_bytes()).hexdigest() == list_digest,
+                        'Shader list changed while resolving locators')
+                require(DICTIONARY_PACK in lookup, 'Missing shader dictionary pack')
+                names.add(DICTIONARY_PACK)
+            selected_size = sum(lookup[name] for name in names)
+            free = shutil.disk_usage(result).free
+            require(free > selected_size, f'Selected files require {selected_size} bytes, {free} bytes available')
             if names:
                 stream_pass('selection-merge.log',
-                            lambda stream: select(stream, expected_size, expected_hash, files, stream_selection, result/'files'))
+                            lambda stream: select(stream, expected_size, expected_hash, files, sorted(names), result/'files'))
             size, digest = expected_size, expected_hash
         report = dict(status='pass', romfs_size=size, romfs_sha256=digest,
                       files=files, integrity='BKTR merge; all six IVFC levels verified')
@@ -239,6 +252,10 @@ def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
                 with (result / 'files' / name).open('rb') as selected:
                     selected_sha256[name] = hashlib.file_digest(selected, 'sha256').hexdigest()
             report['selected_sha256'] = selected_sha256
+            report['selected_bytes'] = selected_size
+            if shader_list is not None:
+                report['shader_selection'] = dict(schema=SCHEMA, candidates=sorted(candidates),
+                                                  shader_list_sha256=list_digest)
         (result/'index.json').write_text(json.dumps(report, indent=2)+'\n')
         result.rename(output)
     print(json.dumps(dict(status='pass', files=len(files), sha256=digest)))
@@ -253,6 +270,8 @@ def main():
     parser.add_argument('--base-romfs', type=Path, help='full decrypted base IVFC section, including hash levels (not a raw RomFS image)')
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--stream-selection', type=Path, help='JSON array of file paths to retain, or [] to index only (Linux)')
+    parser.add_argument('--shader-selection', type=Path, metavar='SHADER_LIST',
+                        help='add all TOTK shader candidates and locator sources to the verified selection')
     parser.add_argument('--expected-size', type=int, help='trusted byte size of the entire merged RomFS')
     parser.add_argument('--expected-sha256', help='trusted SHA-256 of the entire merged RomFS')
     parser.add_argument('--base-7z-member', help='exact member name in a local split archive (base is the first volume)')
@@ -262,6 +281,8 @@ def main():
     selection = json.loads(args.stream_selection.read_text()) if args.stream_selection is not None else None
     if args.stream_selection is not None and selection is None:
         parser.error('--stream-selection must contain a JSON array')
+    if args.shader_selection is not None and selection is None:
+        parser.error('--shader-selection requires --stream-selection')
     using_archive = bool(args.base_7z_member or args.base_7z_size is not None or args.base_7z_volume)
     if using_archive and (not args.base_7z_member or args.base_7z_size is None or args.base_7z_size < 80
                           or selection is None or args.base_romfs is not None or sys.platform != 'linux'):
@@ -271,7 +292,7 @@ def main():
     with base as reader:
         merge(args.base, args.update, args.keys, args.hactool, args.output, base_romfs=args.base_romfs,
               stream_selection=selection, expected_size=args.expected_size, expected_hash=args.expected_sha256,
-              base_reader=reader)
+              base_reader=reader, shader_list=args.shader_selection)
 
 
 if __name__ == '__main__':

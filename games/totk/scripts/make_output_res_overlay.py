@@ -13,7 +13,7 @@ runtime adds that amount to the application memory pool it reports (runtime/serv
 values are the same formula as runtime_output_res_extra_bytes() (runtime/game_patches.c; with --scene, 1.4.3 only:
 runtime/game_patches_v143.c): keep the two in step.
 
-Input: the IVFC-verified local RomFS image (extracted/v0/romfs). Output: extracted/v0/romfs-patches-out/<w>x<h>/<path>
+Input: an IVFC-verified RomFS image or verified selected files. Output: extracted/v0/romfs-patches-out/<w>x<h>/<path>
 and manifest.tsv (path, size, SHA-256 of the overlay, SHA-256 of the original); game content stays in the ignored folder.
 
 --heapdef <file.zs> uses a player mod's replacement of the same file as the base, so the overlay carries the mod's own
@@ -35,10 +35,11 @@ Its native GSys size is 518144 KiB; every other heap field stays byte-identical.
 """
 import argparse, hashlib, json, math, struct
 from pathlib import Path
-import compression.zstd as zstd
+from romfs_assets import open_romfs_assets
 
 BASE_W, BASE_H = 1920, 1080
 HEAPDEF = 'System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs'
+DICTIONARY_PACK = 'Pack/ZsDic.pack.zs'
 DTA_KIB, GRAPHICS_KIB = 113664, 201728   # the shipped values, checked below
 
 SCENE_W, SCENE_H = 1600, 900   # the game's docked scene render size (TOTK_RENDER_RES, 1.4.3)
@@ -55,12 +56,14 @@ def extra_kib(w, h, sw=0, sh=0):
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument('size', help='<width>x<height>, e.g. 2560x1440')
+parser.add_argument('size', nargs='?', help='<width>x<height>, e.g. 2560x1440')
 parser.add_argument('--output-root', type=Path, default=root / 'extracted/v0/romfs-patches-out')
 parser.add_argument('--version', choices=('v0','v121','v143','dkb'), default='v0')
 parser.add_argument('--scene', help='<width>x<height> scene render size (TOTK_RENDER_RES, 1.4.3 / 1.2.1) the heaps must also hold')
 parser.add_argument('--heapdef', type=Path,
                     help='a mod\'s replacement HeapDef(.zs) to build on: its heap sizes are kept, the 2K sizes added')
+parser.add_argument('--romfs', type=Path, help='verified RomFS image or selected-files directory')
+parser.add_argument('--print-selection', action='store_true', help='write the exact JSON selection for extract_update_romfs.py')
 args = parser.parse_args()
 version = args.version
 if version == 'dkb':
@@ -68,6 +71,14 @@ if version == 'dkb':
     # Its parent GSys heap is data in this table; preserve the other heap budgets.
     HEAPDEF = 'System/HeapSize/Product.Nin_Ounce_NVN2.HeapDef.byml.zs'
     DTA_KIB, GRAPHICS_KIB = 204800, 518144
+if args.print_selection:
+    print(json.dumps([HEAPDEF] if version == 'dkb' else [DICTIONARY_PACK, HEAPDEF]))
+    raise SystemExit
+if args.size is None:
+    parser.error('size is required when generating an overlay')
+
+import compression.zstd as zstd
+
 if args.output_root == root / 'extracted/v0/romfs-patches-out': args.output_root = root / f'extracted/{version}/romfs-patches-out'
 w, h = (int(v) for v in args.size.lower().split('x'))
 sw, sh = (int(v) for v in args.scene.lower().split('x')) if args.scene else (0, 0)
@@ -75,9 +86,6 @@ scene_dir = f'-scene-{sw}x{sh}' if sw * sh > SCENE_W * SCENE_H else ''
 assert 640 <= w <= 8192 and 360 <= h <= 8192, 'size out of range'   # VR's headset-shaped canvases go up to 4576x4080 (build_app.py VR_BIG_SIZES)
 assert not args.scene or version in ('v143', 'v121'), '--scene: 1.4.3 and 1.2.1 render their scene at TOTK_RENDER_RES'
 assert not args.scene or (64 <= sw <= 8192 and 64 <= sh <= 8192), 'scene size out of range (TOTK_RENDER_RES: 64..8192 each way)'
-manifest = json.loads((root / f'extracted/{version}/romfs/index.json').read_text())
-assert manifest['status'] == 'pass'
-files = {f['path']: f for f in manifest['files']}
 
 def sarc_members(data):
     assert data[:4] == b'SARC' and data[6:8] == b'\xff\xfe'
@@ -90,11 +98,11 @@ def sarc_members(data):
         out[data[offset:data.index(0, offset, start)].decode()] = (start + lo, start + hi)
     return out
 
-with (root / f'extracted/{version}/romfs/romfs.bin').open('rb') as image:
-    def read(path): f = files[path]; image.seek(f['offset']); b = image.read(f['size']); assert len(b) == f['size']; return b
+romfs = args.romfs or root / f'extracted/{version}/romfs'
+with open_romfs_assets(romfs) as read:
     dictionaries = {}
     if version != 'dkb':
-        pack = zstd.decompress(read('Pack/ZsDic.pack.zs'))
+        pack = zstd.decompress(read(DICTIONARY_PACK))
         for name, (lo, hi) in sarc_members(pack).items():
             d = zstd.ZstdDict(pack[lo:hi]); dictionaries[d.dict_id] = d
     romfs_raw = read(HEAPDEF)       # the manifest's original_sha256 column always names the RomFS file
