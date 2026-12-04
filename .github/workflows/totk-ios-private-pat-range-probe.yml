@@ -1,0 +1,73 @@
+name: TOTK private input PAT range probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      auth_mode:
+        description: Select the isolated fine-grained PAT probe
+        required: true
+        type: choice
+        default: disabled
+        options:
+          - disabled
+          - fine-grained-pat
+
+permissions:
+  contents: read
+
+concurrency:
+  group: totk-private-pat-range-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: >-
+      github.repository == 'ajellia81-cmd/MacNativeGames' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.default_branch == 'main' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      github.run_attempt == 1 &&
+      inputs.auth_mode == 'fine-grained-pat'
+    environment: totk-ios-manual
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Refuse debug execution
+        env:
+          DEBUG_RUN: ${{ runner.debug }}
+        run: test "${DEBUG_RUN:-}" != 1
+
+      - name: Check out the reviewed PAT probe entry point
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: /.github/scripts/totk-private-pat-range-probe.py
+          sparse-checkout-cone-mode: false
+
+      - name: Check out the pinned range validator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 895a024da76ed337fbc6799fb56478c24c90ee08
+          path: probe-source
+          persist-credentials: false
+          sparse-checkout: /games/totk/scripts/release_volume_reader.py
+          sparse-checkout-cone-mode: false
+
+      - name: Verify the private 32-byte range response with a PAT
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          TOTK_PAT_PROBE_MODE: ${{ inputs.auth_mode }}
+          TOTK_PAT_PROBE_READ_TOKEN: ${{ secrets.TOTK_PAT_PROBE_READ_TOKEN }}
+          TOTK_PAT_PROBE_REPOSITORY: ${{ secrets.TOTK_PAT_PROBE_REPOSITORY }}
+          TOTK_PAT_PROBE_REPOSITORY_ID: ${{ secrets.TOTK_PAT_PROBE_REPOSITORY_ID }}
+          TOTK_PAT_PROBE_RELEASE_ID: ${{ secrets.TOTK_PAT_PROBE_RELEASE_ID }}
+          TOTK_PAT_PROBE_ASSET_ID: ${{ secrets.TOTK_PAT_PROBE_ASSET_ID }}
+        run: |
+          if python3 .github/scripts/totk-private-pat-range-probe.py >/dev/null 2>&1; then
+            printf '%s\n' 'Private PAT range probe passed.'
+          else
+            printf '%s\n' 'Private PAT range probe failed.' >&2
+            exit 1
+          fi
