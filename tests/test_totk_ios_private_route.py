@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tarfile
@@ -146,6 +147,82 @@ class PrivateRouteTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "available bytes"):
                 route.prepare(self.work, "fake", 1, 42, "0" * 64)
             self.assertEqual(api.call_count, 3)
+
+    def test_multipart_pack_and_stage_without_persisting_downloaded_parts(self):
+        self.fixture()
+        icon_hash = hashlib.sha256(b"fixture").hexdigest()
+        parts = self.root / route.PARTS_DIRECTORY
+        staged = self.root / "staged"
+        staged.mkdir()
+        real_unpack = route.unpack
+        with patch.multiple(route, PART_BYTES=256, COMPRESSED_LIMIT=2304, ICON_SHA=icon_hash):
+            digest = route.pack(self.work, parts, multipart=True)
+            files = sorted(parts.iterdir())
+            self.assertGreater(len(files), 1)
+            self.assertTrue(all(path.stat().st_size == 256 for path in files[:-1]))
+            self.assertEqual(digest, hashlib.sha256(b"".join(path.read_bytes() for path in files)).hexdigest())
+            assets = [dict(name=part.name, id=i, size=part.stat().st_size, state="uploaded",
+                           digest=f"sha256:{route.sha(part)}") for i, part in enumerate(files, start=1)]
+
+            def response(host, method, endpoint, _headers):
+                self.assertEqual((host, method), (route.API, "GET"))
+                part = files[int(endpoint.rsplit("/", 1)[-1]) - 1]
+                return Mock(), Mock(status=200, read=io.BytesIO(part.read_bytes()).read)
+
+            def inspect_archive(archive, work):
+                self.assertEqual(list(work.iterdir()), [archive])
+                self.assertEqual(route.sha(archive), digest)
+                return real_unpack(archive, work)
+
+            metadata = [dict(full_name=route.INPUT, id=15, private=True), dict(id=42, draft=True), assets[::-1]]
+            with patch.object(route, "api", side_effect=metadata), patch.object(
+                route, "connection", side_effect=response
+            ), patch.object(route, "unpack", side_effect=inspect_archive):
+                route.prepare(staged, "fixture", 15, 42, digest)
+        self.assertFalse((staged / route.ASSET).exists())
+        self.assertEqual(route.location(staged, route.ICON).read_bytes(), b"fixture")
+        self.assertFalse(list(staged.rglob("*.part*")))
+
+    def test_multipart_rejects_gap_duplicate_wrong_size_or_missing_digest(self):
+        part = dict(name=route.part_name(1), id=1, size=route.PART_BYTES, state="uploaded", digest="sha256:" + "0" * 64)
+        cases = [
+            [part, {**part, "name": route.part_name(3), "id": 2}],
+            [part, {**part, "name": route.part_name(2)}],
+            [{**part, "size": 2}, {**part, "name": route.part_name(2), "id": 2}],
+            [{**part, "digest": None}],
+        ]
+        for assets in cases:
+            with self.subTest(assets=assets), self.assertRaises(ValueError):
+                route.prepared_assets(assets)
+
+    def test_multipart_reserves_combined_bytes_before_any_download(self):
+        asset = dict(name=route.part_name(1), id=1, size=route.PART_BYTES, state="uploaded", digest="sha256:" + "0" * 64)
+        last = {**asset, "name": route.part_name(2), "id": 2, "size": 1}
+        metadata = [dict(full_name=route.INPUT, id=15, private=True), dict(id=42, draft=True), [asset, last]]
+        with patch.object(route, "api", side_effect=metadata), patch.object(
+            route.shutil, "disk_usage", return_value=Mock(free=route.START_RESERVE + route.PART_BYTES)
+        ), patch.object(route, "download_prepared") as download:
+            with self.assertRaisesRegex(route.SpaceError, "Prepared archive download"):
+                route.prepare(self.work, "fixture", 15, 42, "a" * 64)
+            download.assert_not_called()
+        self.assertFalse((self.work / route.ASSET).exists())
+
+    def test_multipart_refuses_corrupt_part_or_combined_digest_before_extraction(self):
+        payload = b"fixture"
+        actual = hashlib.sha256(payload).hexdigest()
+        for part_digest, combined, reason in [
+            ("0" * 64, actual, "release asset digest"),
+            (actual, "0" * 64, "reconstructed prepared archive digest"),
+        ]:
+            asset = dict(name=route.part_name(1), id=1, size=len(payload), state="uploaded", digest="sha256:" + part_digest)
+            metadata = [dict(full_name=route.INPUT, id=15, private=True), dict(id=42, draft=True), [asset]]
+            with self.subTest(reason=reason), patch.object(route, "api", side_effect=metadata), patch.object(
+                route, "connection", return_value=(Mock(), Mock(status=200, read=io.BytesIO(payload).read))
+            ), patch.object(route, "unpack") as unpack:
+                with self.assertRaisesRegex(ValueError, reason):
+                    route.prepare(self.work, "fixture", 15, 42, combined)
+                unpack.assert_not_called()
+            self.assertFalse((self.work / route.ASSET).exists())
 
     def test_delivery_is_draft_only_and_deletes_own_draft_on_upload_failure(self):
         self.write("ipa-verified")

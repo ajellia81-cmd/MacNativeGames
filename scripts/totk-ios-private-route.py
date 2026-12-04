@@ -1,6 +1,7 @@
 """Move only the reviewed first-build inputs and outputs between private releases."""
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import http.client
 import json
@@ -29,6 +30,10 @@ DISPLAY_NAME = "젤다의 전설 티어스 오브 더 킹덤"
 ICON_SHA = "45130d5b99b50f53e63a22702ad8b86364850c6e067c9bc7db9743b88e0fcbc2"
 ASSET_LIMIT = 2 * 1024**3
 EXPANDED_LIMIT = 8 * 1024**3
+PART_BYTES = 1024**3
+MAX_PARTS = 9
+COMPRESSED_LIMIT = PART_BYTES * MAX_PARTS
+PARTS_DIRECTORY = "totk-v143-prepared-parts"
 PRIVATE_MIN_FREE = 60 * 1024**3
 MIB = 1024**2
 START_RESERVE = 512 * MIB
@@ -279,7 +284,7 @@ def verify_repository(token, repo, expected_id):
             "unexpected destination repository")
 
 
-def download(token, asset, expected_size, expected_digest, output):
+def download_into(token, asset, expected_size, expected_digest, open_output):
     conn, response = connection(API, "GET", f"/repos/{INPUT}/releases/assets/{asset}",
                                 headers(token, "application/octet-stream"))
     try:
@@ -293,7 +298,7 @@ def download(token, asset, expected_size, expected_digest, output):
         require(response.status == 200, "release asset download failed")
         digest = hashlib.sha256()
         received = 0
-        with output.open("xb") as target:
+        with open_output() as target:
             while block := response.read(CHUNK):
                 received += len(block)
                 require(received <= expected_size, "release asset exceeds declared size")
@@ -304,6 +309,56 @@ def download(token, asset, expected_size, expected_digest, output):
         conn.close()
 
 
+def download(token, asset, expected_size, expected_digest, output):
+    download_into(token, asset, expected_size, expected_digest, lambda: output.open("xb"))
+
+
+def part_name(number):
+    return f"{ASSET}.part{number:02d}"
+
+
+def prepared_assets(assets):
+    require(isinstance(assets, list) and 0 < len(assets) <= MAX_PARTS and
+            all(isinstance(asset, dict) for asset in assets), "invalid prepared release attachment count")
+    names = [asset.get("name") for asset in assets]
+    require(all(isinstance(name, str) for name in names), "invalid prepared asset name")
+    ordered = sorted(assets, key=lambda asset: asset["name"])
+    single = names == [ASSET]
+    require(single or [asset["name"] for asset in ordered] == [part_name(i) for i in range(1, len(ordered) + 1)],
+            "expected one prepared bundle or a contiguous set of private parts")
+    asset_ids = set()
+    total = 0
+    for index, asset in enumerate(ordered):
+        asset_id, size = asset.get("id"), asset.get("size")
+        require(type(asset_id) is int and asset_id > 0 and asset_id not in asset_ids and
+                asset.get("state") == "uploaded", "invalid prepared asset identity")
+        require(type(size) is int and 0 < size < ASSET_LIMIT, "invalid prepared asset size")
+        if not single:
+            require(size <= PART_BYTES and (index == len(ordered) - 1 or size == PART_BYTES),
+                    "invalid prepared part size")
+            part_digest = asset.get("digest")
+            require(isinstance(part_digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", part_digest),
+                    "missing private part digest")
+        total += size
+        asset_ids.add(asset_id)
+    require(total <= COMPRESSED_LIMIT, "prepared compressed archive is too large")
+    return ordered, total
+
+
+def download_prepared(token, assets, digest, archive):
+    if assets[0]["name"] == ASSET:
+        asset = assets[0]
+        download(token, asset["id"], asset["size"], digest, archive)
+        return
+    # Verify each release asset while appending directly to the sole local
+    # archive. The trusted combined digest is checked before reading any tar.
+    with archive.open("xb") as target:
+        for asset in assets:
+            download_into(token, asset["id"], asset["size"], asset["digest"].removeprefix("sha256:"),
+                          lambda: nullcontext(target))
+    require(sha(archive) == digest, "reconstructed prepared archive digest mismatch")
+
+
 def prepare(work, token, repo_id, release_id, digest):
     require(release_id > 0 and release_id != RAW_RELEASE and HEX.fullmatch(digest), "expected a pinned prepared release")
     require_space(work, "Before reading the prepared attachment metadata", 0)
@@ -311,16 +366,11 @@ def prepare(work, token, repo_id, release_id, digest):
     endpoint = f"/repos/{INPUT}/releases/{release_id}"
     release = api(token, "GET", endpoint, 200)
     require(release.get("id") == release_id and release.get("draft") is True, "expected a separate prepared draft")
-    assets = api(token, "GET", endpoint + "/assets?per_page=2", 200)
-    require(len(assets) == 1 and assets[0].get("name") == ASSET and assets[0].get("state") == "uploaded",
-            "expected exactly one prepared bundle")
-    asset = assets[0]
-    require(type(asset.get("id")) is int and asset["id"] > 0, "invalid prepared asset ID")
-    require(type(asset.get("size")) is int and 0 < asset["size"] < ASSET_LIMIT, "invalid prepared asset size")
+    assets, total = prepared_assets(api(token, "GET", endpoint + f"/assets?per_page={MAX_PARTS + 1}", 200))
     archive = work / ASSET
-    require_space(work, "Prepared archive download", allocated(asset["size"], allocation_unit(work)), report=True)
+    require_space(work, "Prepared archive download", allocated(total, allocation_unit(work)), report=True)
     try:
-        download(token, asset["id"], asset["size"], digest, archive)
+        download_prepared(token, assets, digest, archive)
         unpack(archive, work)
     finally:
         archive.unlink(missing_ok=True)
@@ -556,13 +606,14 @@ def write_ipa(work, app, ipa):
 
 
 class LimitedWriter:
-    def __init__(self, output):
+    def __init__(self, output, *, overflow="Shader archive exceeds the single-asset limit; review private multipart delivery"):
         self.output = output
+        self.overflow = overflow
         self.count = 0
 
     def write(self, data):
         if self.count + len(data) >= ASSET_LIMIT:
-            raise SpaceError("Shader archive exceeds the single-asset limit; review private multipart delivery")
+            raise SpaceError(self.overflow)
         written = self.output.write(data)
         self.count += written
         return written
@@ -619,25 +670,77 @@ def collect(work):
     return candidates
 
 
-def pack(work, output):
-    require(output.name == ASSET and not output.exists(), "unexpected or existing prepared archive")
+class PartWriter:
+    """Write a single gzip stream straight into numbered release-sized files."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.digest = hashlib.sha256()
+        self.number = self.count = self.total = 0
+        self.file = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.file is not None:
+            self.file.close()
+
+    def write(self, data):
+        require(self.total + len(data) <= COMPRESSED_LIMIT, "prepared compressed archive is too large")
+        remaining = memoryview(data)
+        while remaining:
+            if self.file is None:
+                self.number += 1
+                require(self.number <= MAX_PARTS, "too many prepared release parts")
+                require_space(self.directory, "Private part write", PART_BYTES)
+                self.file = (self.directory / part_name(self.number)).open("xb")
+            chunk = remaining[:PART_BYTES - self.count]
+            self.file.write(chunk)
+            self.digest.update(chunk)
+            self.count += len(chunk)
+            remaining = remaining[len(chunk):]
+            if self.count == PART_BYTES:
+                self.file.close()
+                self.file = None
+                self.count = 0
+        self.total += len(data)
+        return len(data)
+
+
+def write_prepared_tar(archive, work, names):
+    for name in sorted(names):
+        source = location(work, name)
+        size = source.stat().st_size
+        require(size < ASSET_LIMIT, "producer file too large")
+        entry = tarfile.TarInfo(name)
+        entry.size = size
+        entry.mode = 0o600
+        with source.open("rb") as body:
+            archive.addfile(entry, body)
+
+
+def pack(work, output, *, multipart=False):
+    expected_name = PARTS_DIRECTORY if multipart else ASSET
+    require(output.name == expected_name and not output.exists(), "unexpected or existing prepared output")
     names = collect(work)
     verify_staged(work, names)
     require(sum(location(work, name).stat().st_size for name in names) <= EXPANDED_LIMIT, "producer output too large")
     with tempfile.TemporaryDirectory(dir=output.parent) as staging:
+        if multipart:
+            candidate = Path(staging) / PARTS_DIRECTORY
+            candidate.mkdir()
+            with PartWriter(candidate) as writer:
+                with tarfile.open(fileobj=writer, mode="w|gz", format=tarfile.USTAR_FORMAT) as archive:
+                    write_prepared_tar(archive, work, names)
+            require(writer.total > 0, "prepared archive is empty")
+            candidate.rename(output)
+            return writer.digest.hexdigest()
         candidate = Path(staging) / ASSET
-        with tarfile.open(candidate, "x:gz", format=tarfile.USTAR_FORMAT, dereference=True) as archive:
-            for name in sorted(names):
-                source = location(work, name)
-                asset_size_if_nonempty = source.stat().st_size
-                require(asset_size_if_nonempty < ASSET_LIMIT, "producer file too large")
-                entry = tarfile.TarInfo(name)
-                entry.size = asset_size_if_nonempty
-                entry.mode = 0o600
-                with source.open("rb") as body:
-                    archive.addfile(entry, body)
-        if candidate.stat().st_size >= ASSET_LIMIT:
-            raise SpaceError("Prepared bundle requires private multipart staging")
+        with candidate.open("xb") as target:
+            writer = LimitedWriter(target, overflow="Prepared bundle requires private multipart staging")
+            with tarfile.open(fileobj=writer, mode="w|gz", format=tarfile.USTAR_FORMAT) as archive:
+                write_prepared_tar(archive, work, names)
         asset_size(candidate)
         os.link(candidate, output)
     return sha(output)
@@ -665,18 +768,20 @@ def produce(args):
     src.step_update_data(tree, args.base, update, args.keys, logs, version=version)
     src.step_shaders(tree, logs, version=version)
     src.make_game_data(tree, version, logs, env)
-    pack_prepared(work, args.icon, args.output)
+    pack_prepared(work, args.icon, args.output, multipart=args.multipart)
 
 
-def pack_prepared(work, icon, output):
+def pack_prepared(work, icon, output, *, multipart=False):
     require(sha(icon) == ICON_SHA, "wrong approved icon")
     target = location(work, ICON)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if icon != target:
+    if target.exists() or target.is_symlink():
+        require(target.is_file() and not target.is_symlink() and sha(target) == ICON_SHA, "wrong staged icon digest")
+    elif icon != target:
         with icon.open("rb") as source, target.open("xb") as staged:
             shutil.copyfileobj(source, staged)
     location(work, "display-name").write_text(DISPLAY_NAME + "\n", encoding="utf-8")
-    print(pack(work, output))
+    print(pack(work, output, multipart=multipart))
 
 
 def main():
@@ -688,6 +793,7 @@ def main():
         if name in ("setup", "metal", "link", "produce"):
             sub.add_argument("port", type=lambda p: Path(p).resolve())
         if name in ("produce", "pack"):
+            sub.add_argument("--multipart", action="store_true", help="write private one-GiB parts directly")
             options = ("base", "update", "keys", "firmware", "icon", "output") if name == "produce" else ("icon", "output")
             for option in options:
                 sub.add_argument("--" + option, required=True, type=lambda p: Path(p).resolve())
@@ -709,7 +815,7 @@ def main():
         if args.command == "produce":
             produce(args)
         else:
-            pack_prepared(args.work, args.icon, args.output)
+            pack_prepared(args.work, args.icon, args.output, multipart=args.multipart)
     else:
         token = os.environ.pop("TOTK_INSTALLATION_TOKEN")
         repo_id = int(os.environ["TOTK_EXPECTED_REPOSITORY_ID"])

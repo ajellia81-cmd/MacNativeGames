@@ -65,8 +65,9 @@ generates the local export manifest for the existing `build_ipa.py` verifier.
 This split has not been run on real assets or Apple Silicon.
 
 The runner only accepts a separate prepared draft in the existing private input
-repository with one fixed-name attachment. It requires the draft ID and
-archive SHA-256 from the protected environment and rejects the raw draft ID.
+repository. It accepts either the fixed-name prepared archive or a contiguous
+set of numbered private parts. It requires the draft ID and whole archive
+SHA-256 from the protected environment and rejects the raw draft ID.
 
 ### Public disk budget
 
@@ -97,17 +98,34 @@ coverage only, with no actual build or runner capacity measurement.
 
 ### Release attachment size
 
-Keep the prepared bundle, IPA and shader gzip each strictly below 2 GiB.
-The route refuses a larger compressed input, an IPA whose conservative bound
-reaches the limit, or a shader archive that would reach it while writing.
-It creates no draft until the verified delivery files fit. If the measured
-prepared bundle or shader gzip needs multiple private assets, a future split
-route must pin order, sizes, per-part SHA-256 and the combined SHA-256 and
-avoid retaining a second set of the parts on the runner. Splitting alone
-does not lower the expanded-tree or compiler requirement. The first IPA
-delivery assumes one installable attachment, so splitting the IPA would
-also require a verified reassembly path before sideloading. Actual attachment
-sizes and the need for splitting remain unmeasured.
+Each release attachment stays strictly below 2 GiB. The default private
+producer writes one gzip and stops at the attachment limit. If it needs
+multiple assets, use the offline producer's explicit multipart mode:
+
+```sh
+bash scripts/totk-ios-private-route.sh pack "$PRIVATE_WORK" --multipart \
+  --icon "$APPROVED_ICNS" --output "$PRIVATE_OUTPUT/totk-v143-prepared-parts"
+```
+
+This writes up to nine one-GiB parts directly from a single gzip stream, with
+a possibly shorter final part, and prints the combined SHA-256. Publish only
+the numbered files together in the same approved private **prepared** draft.
+Do not mix an original package or a single prepared gzip into that draft.
+Use the combined digest in the protected `TOTK_PREPARED_SHA256` setting.
+
+The receiving route checks the contiguous names, sizes and GitHub's SHA-256
+metadata for every part. It reserves the total compressed size first and
+appends each verified transfer to one local temporary archive. It checks the
+combined SHA-256 before inspecting the tar. A rejected part or archive is
+removed before any extraction. The peak staging estimate still includes
+the combined gzip and the expanded tree. This mode does not lower the
+Metal or Xcode requirements.
+
+The first IPA and external shader gzip each still use one private attachment.
+If either exceeds its single-asset limit, the route stops before creating an
+output draft. A split IPA would require a verified reassembly path before
+sideloading. Actual attachment sizes and whether multipart input is needed
+remain unmeasured.
 
 Two installation tokens are scoped to the existing private repositories.
 `TOTK_INPUT_INSTALLATION_TOKEN` has Contents read on the input repository.
