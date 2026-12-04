@@ -23,7 +23,8 @@ from extract_exefs import (load_keys, container_entries, common_tickets, nca_inv
 from extract_romfs import index_romfs
 from romfs_stream import scan, select
 from romfs_shader_selection import DICTIONARY_PACK, SCHEMA, required_locator_files, scan_shader_candidates
-from split_7z_reader import Split7zMember
+from split_7z_reader import RangeVolumeSource, Split7zMember
+from release_volume_reader import BLOCK as RELEASE_BLOCK, ReleaseVolumeReader
 
 # Some keys files hold these as 17 bytes: the 16-byte source plus a trailing NUL.
 # hactool exits unless the value is exactly 16 bytes, before any BKTR check.
@@ -277,18 +278,46 @@ def main():
     parser.add_argument('--base-7z-member', help='exact member name in a local split archive (base is the first volume)')
     parser.add_argument('--base-7z-size', type=int, help='trusted decoded byte size of the base archive member')
     parser.add_argument('--base-7z-volume', action='append', type=Path, default=[], help='each additional local volume in order')
+    parser.add_argument('--base-7z-release-manifest', type=Path,
+                        help='private scoped release manifest; use - as the base argument')
     args = parser.parse_args()
     selection = json.loads(args.stream_selection.read_text()) if args.stream_selection is not None else None
     if args.stream_selection is not None and selection is None:
         parser.error('--stream-selection must contain a JSON array')
     if args.shader_selection is not None and selection is None:
         parser.error('--shader-selection requires --stream-selection')
-    using_archive = bool(args.base_7z_member or args.base_7z_size is not None or args.base_7z_volume)
+    remote = args.base_7z_release_manifest
+    if remote is not None and ('GITHUB_ACTIONS' in os.environ or args.base != Path('-') or args.base_7z_volume):
+        parser.error('private release input needs - and is available only outside GitHub Actions')
+    using_archive = bool(args.base_7z_member or args.base_7z_size is not None or args.base_7z_volume or remote)
     if using_archive and (not args.base_7z_member or args.base_7z_size is None or args.base_7z_size < 80
                           or selection is None or args.base_romfs is not None or sys.platform != 'linux'):
         parser.error('split input requires a member, size and Linux stream selection')
-    base = (Split7zMember([args.base, *args.base_7z_volume], args.base_7z_member, args.base_7z_size)
-            if using_archive else nullcontext(None))
+    if remote is not None:
+        if (not isinstance(selection, list) or not all(isinstance(name, str) for name in selection)
+                or args.expected_size is None or args.expected_size < 80
+                or not re.fullmatch(r'[a-f0-9]{64}', args.expected_sha256 or '')):
+            parser.error('private release input requires a trusted RomFS size, SHA-256 and selection')
+        token = os.environ.pop('TOTK_INPUT_INSTALLATION_TOKEN', None)
+        if not token:
+            parser.error('private release input needs the scoped installation token')
+        try:
+            with remote.open('rb') as manifest:
+                raw = manifest.read((128 << 10) + 1)
+            if len(raw) > (128 << 10):
+                raise ValueError('Oversized private manifest')
+            config = json.loads(raw)
+            if not isinstance(config, dict):
+                raise ValueError('Invalid private manifest')
+            transport = ReleaseVolumeReader(config, token)
+            ranges = RangeVolumeSource(transport.sizes, transport.read_range, RELEASE_BLOCK)
+            base = Split7zMember([], args.base_7z_member, args.base_7z_size, source=ranges)
+        except (OSError, ValueError, KeyError, TypeError):
+            parser.exit(1, 'Private split-volume setup failed; no local archive was written.\n')
+    elif using_archive:
+        base = Split7zMember([args.base, *args.base_7z_volume], args.base_7z_member, args.base_7z_size)
+    else:
+        base = nullcontext(None)
     with base as reader:
         merge(args.base, args.update, args.keys, args.hactool, args.output, base_romfs=args.base_romfs,
               stream_selection=selection, expected_size=args.expected_size, expected_hash=args.expected_sha256,

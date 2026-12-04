@@ -1,4 +1,4 @@
-"""Bounded, local split-7z member reader for Linux preparation.
+"""Bounded split-7z member reader for Linux preparation.
 
 Offsets within the compressed volumes are seekable. Offsets within the decoded
 member are serviced by sequential decoding with a rolling window. The caller
@@ -90,11 +90,58 @@ class VolumeSource:
         self.file, self.number = None, -1
 
 
+class RangeVolumeSource:
+    """Seekable split volumes with one aligned, in-memory compressed block."""
+
+    def __init__(self, sizes, read_range, block=4 << 20):
+        self.ends = [0]
+        for size in sizes:
+            if not 0 < size:
+                raise ValueError('Invalid range volume size')
+            self.ends.append(self.ends[-1] + size)
+        if len(self.ends) < 2 or block <= 0:
+            raise ValueError('Missing range volumes or invalid block length')
+        self.position = 0
+        self.block = block
+        self.fetch = read_range
+        self.cached = None
+        self.data = b''
+
+    def seek(self, offset, whence):
+        self.position = bounded_seek(offset, whence, self.position, self.ends[-1])
+        return self.position
+
+    def readinto(self, buffer):
+        if not buffer or self.position == self.ends[-1]:
+            return 0
+        index = bisect.bisect_right(self.ends, self.position) - 1
+        offset = self.position - self.ends[index]
+        start = (offset // self.block) * self.block
+        key = (index, start)
+        if self.cached != key:
+            length = min(self.block, self.ends[index + 1] - self.ends[index] - start)
+            self.close()
+            data = self.fetch(index, start, length)
+            if len(data) != length:
+                raise OSError('Short split-volume block')
+            self.cached, self.data = key, data
+        inside = offset - start
+        size = min(len(buffer), len(self.data) - inside)
+        buffer[:size] = memoryview(self.data)[inside:inside + size]
+        self.position += size
+        return size
+
+    def close(self):
+        self.cached, self.data = None, b''
+
+
 class Split7zMember:
-    def __init__(self, volumes, member, expected_size):
+    def __init__(self, volumes, member, expected_size, *, source=None):
         if expected_size < 0:
             raise ValueError('Invalid expected size')
-        self.source = VolumeSource(volumes)
+        if source is not None and volumes:
+            raise ValueError('Specify one split-volume source')
+        self.source = source if source is not None else VolumeSource(volumes)
         self.lib = archive_library()
         self.name, self.size = os.fsencode(member), expected_size
         self.position = self.decoded_bytes = self.restarts = 0

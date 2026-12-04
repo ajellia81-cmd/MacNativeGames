@@ -31,9 +31,8 @@ This path does not write `romfs.bin`. It must still have room for all retained
 files and subsequent shader outputs. Compressed packages are retained when
 their header matches, even when they eventually contain no shaders. The
 actual retained size and time are unknown until measured with an authorized
-input. Local split 7z volumes must already be accessible to this extractor.
-This draft supplies neither a remote authenticated split-volume reader nor
-the separate complete runtime RomFS the phone needs.
+input. The private release input described below can supply the split volumes.
+The separate complete runtime RomFS for the phone remains to be prepared.
 
 ## Linux shader translation
 
@@ -82,3 +81,31 @@ an exact Content-Range. If the server offers a full response, the probe
 closes it without reading its body. The byte contents, token, attachment
 names and signed redirect are never printed or saved. It cannot run in
 GitHub Actions and does not accept keys or write a download.
+
+## Read split volumes in a private Linux job
+
+The draft transport accepts `--base-7z-release-manifest` with `-` in place of
+the local first volume. It also requires the original member name and size,
+the pinned whole merged RomFS size and SHA-256, and a stream selection.
+The local manifest records `repository`, `release_id`, and `volumes` (ordered
+objects with `name`, integer `id`, integer `size`, and `sha256`).
+It is kept in the private work directory. The update NSP remains a separate
+local input. Provide the scoped app installation token only through the
+approved private environment. The command removes that environment variable
+before starting the native child. GitHub Actions is rejected for this route.
+
+The reader matches all nine volumes against the private release metadata,
+requests at most 4 MiB per fetch, and retains one compressed block in RAM.
+It requires matching range boundaries and a stable strong ETag, and closes
+a full-file response without reading its body. It sends the token only to
+the GitHub API. A cached signed link can be refreshed once on a rejection,
+with the original ETag enforced on the replacement response. The full
+RomFS stream is still checked against its independently pinned size and
+digest before the index and selected files are published. The SHA-256
+values in the release metadata bind asset identities. The reader does
+not re-hash every byte of the compressed volumes.
+
+An offline fixture exercised this input through libarchive, the native
+socket bridge and the selection CLI, with zero locally downloaded volumes.
+Real range responses, validator availability, transfer time and disk
+headroom for the real selected files have yet to be measured.
