@@ -68,6 +68,19 @@ jobs:
           if python3 .github/scripts/totk-private-pat-range-probe.py >/dev/null 2>&1; then
             printf '%s\n' 'Private PAT range probe passed.'
           else
-            printf '%s\n' 'Private PAT range probe failed.' >&2
+            case "$?" in
+              10) stage='workflow context' ;;
+              11) stage='probe configuration' ;;
+              12) stage='range validator import' ;;
+              13) stage='repository metadata' ;;
+              14) stage='draft release metadata' ;;
+              15) stage='attachment metadata' ;;
+              16) stage='asset API request' ;;
+              17) stage='asset redirect' ;;
+              18) stage='CDN range request' ;;
+              19) stage='range response validation' ;;
+              *) stage='probe entry point' ;;
+            esac
+            printf 'Private PAT range probe failed at %s.\n' "$stage" >&2
             exit 1
           fi
