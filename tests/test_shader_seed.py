@@ -1,4 +1,5 @@
 """Shader preparation uses local game containers; seed import preserves user variants."""
+from contextlib import nullcontext
 import hashlib
 import importlib.util
 import json
@@ -230,7 +231,7 @@ class ShaderKeyScope(unittest.TestCase):
             output = root/'seed'
             with mock.patch.object(seed, 'MIN_SHADERS', 1), mock.patch.dict(seed.GAMES['totk'], min_shaders=1), \
                     mock.patch.object(seed, 'inventory', return_value=({}, shaders, {rows[0][0]}, [])) as inventory, \
-                    mock.patch.object(seed, 'source_reader', return_value=lambda _: None), \
+                    mock.patch.object(seed, 'source_reader', return_value=nullcontext(lambda _: None)), \
                     mock.patch.object(seed, 'located', return_value=extra), \
                     mock.patch.object(seed.subprocess, 'Popen', side_effect=Service):
                 manifest = seed.prepare(romfs, output, translator, cross, '1.2.1', shared)
@@ -317,7 +318,7 @@ class ShaderKeyScope(unittest.TestCase):
         with mock.patch.object(seed, 'MIN_SHADERS', 1), mock.patch.dict(seed.GAMES['totk'], min_shaders=1), \
                 mock.patch.object(seed, 'inventory', return_value=({}, dict(shaders), set(startup), [])) as inventory, \
                 mock.patch.object(seed, 'located', return_value={}), \
-                mock.patch.object(seed, 'source_reader', return_value=lambda _: None), \
+                mock.patch.object(seed, 'source_reader', return_value=nullcontext(lambda _: None)), \
                 mock.patch.object(seed.ShaderList, 'load', return_value=mock.Mock(
                     variants={(key, deps) for key, deps in listed}, locators=set())), \
                 mock.patch.object(seed.subprocess, 'Popen', side_effect=Service):

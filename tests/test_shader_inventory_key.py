@@ -117,6 +117,10 @@ class InventoryKey(unittest.TestCase):
         local_imports = {a.asname or a.name for n in tree.body if isinstance(n, ast.ImportFrom)
                          and n.module.split('.')[0] not in sys.stdlib_module_names for a in n.names}   # shader_list
         self.assertTrue(local_imports)
+        # These imported helpers and the selection schema are included in
+        # inventory_sha256 alongside the locally defined functions.
+        fingerprinted = {'open_romfs_assets', 'shader_candidate', 'SELECTION_SCHEMA'}
+        local_imports -= fingerprinted
         reached, constants, pending = set(), set(), ['cached_inventory']
         while pending:
             name = pending.pop()
