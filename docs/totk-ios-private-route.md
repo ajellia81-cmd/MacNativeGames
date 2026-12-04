@@ -2,8 +2,9 @@
 
 The draft workflow remains disabled behind the protected main ref, the
 `totk-ios-manual` approval environment and the unset `TOTK_PRIVATE_ROUTE_READY`
-variable. The public macOS job only performs device compilation, Metal
-compilation and packaging. It does not run the private producer.
+variable. The public macOS job builds the exporter from pinned source, exports
+from authenticated rewritten modules and runtime tables, and compiles and
+packages the device binary. It does not run the private producer.
 
 ## What creates the prepared bundle
 
@@ -22,33 +23,50 @@ bash scripts/totk-ios-private-route.sh produce "$PRIVATE_WORK" "$PINNED_PORT" \
   --output "$PRIVATE_OUTPUT/totk-v143-prepared.tar.gz"
 ```
 
-The producer calls the pinned `build_app.py` stages in order. The stages identify
-the base and the update, verify the update ExeFS and rewrite ARM64 modules,
-verify fonts and merge the 1.4.3 RomFS with IVFC and expected hash checks, build
-overlays and the startup shader seed, then build the runtime and run its native
-`export-ios` command. It authenticates the approved icon and writes the export
-manifest and the archive SHA-256. The producer retains the verified full RomFS
-on its private volume for separate device data preparation.
+The producer calls the pinned `build_app.py` stages to verify the update ExeFS,
+rewrite ARM64 modules, verify fonts and the merged RomFS, and build overlays,
+runtime tables and the startup shader seed. It authenticates the approved icon
+and writes the archive SHA-256. Its existing full-image fallback retains the
+verified full RomFS on the private volume for separate device preparation.
+Apple Silicon remains necessary for that fallback's current shader translator.
 
-Draft PR #2 adds a Linux split-archive and native BKTR path in
-`games/totk/scripts/extract_update_romfs.py`. It can generate a verified index
-and selected assets without writing the full image. The pinned seed and overlay
-consumers still seek into the full RomFS and the native export requires Darwin
-ARM64. PR #2 therefore cannot replace the private producer itself. This producer
-requires a seekable base XCI beforehand and does not assume the raw GitHub draft
-is already materialized. There is no verified private Apple Silicon host for
-that producer under the current constraints.
+PR #2 adds a Linux split archive and BKTR path in
+`games/totk/scripts/extract_update_romfs.py`. The script
+`make_romfs_patches.py --version v143 --print-selection` emits the exact three
+paths for the first overlay. Give that JSON to the extractor's
+`--stream-selection` and point `make_romfs_patches.py --romfs` at the resulting
+verified directory. The overlay reads only those authenticated files.
+`prepare_romfs_backend.py` can generate the native index from the verified
+index without storing the image. The output resolution overlay still opens
+the full image to get the heap definition and dictionary pack. The current
+startup shader inventory for TOTK examines every indexed file and its
+translator is the pinned macOS ARM64 NativeAOT executable. A complete Linux
+producer and the full device runtime data are still separate work.
+
+The offline `pack` command can compress a complete prepared work tree on Linux
+once those inputs exist. It expects the same `source-work/totk` layout.
+Neither exporter output nor the native host binary is accepted in the bundle.
+
+```sh
+bash scripts/totk-ios-private-route.sh pack "$PRIVATE_WORK" \
+  --icon "$APPROVED_ICNS" --output "$PRIVATE_OUTPUT/totk-v143-prepared.tar.gz"
+```
 
 ## Public runner input and private output
 
-The staged archive contains just the versioned rewritten/fixup files, exported
-text segments, authenticated export manifest, runtime tables and metadata,
+The archive contains rewritten modules and fixups, runtime tables and metadata,
 RomFS indexes, overlays, startup shader sources and reflection, shared fonts,
-and the approved icon and display name. Raw XCI/NSP/NCA files, 7z volumes,
-firmware NCAs, keys, ExeFS, host executables, logs and the complete RomFS are
-excluded. The app expects its runtime RomFS to be supplied separately in
-`Documents/GameData`. Native libraries compiled solely from the pinned public
-tree are prepared in a token-free step.
+and the approved icon and display name. No original XCI/NSP/NCA, 7z volumes,
+firmware NCAs, keys, ExeFS, host executables, logs or complete RomFS are staged.
+The phone expects its runtime RomFS separately in `Documents/GameData`.
+
+The token-free setup builds the pinned `build/totk-native-v143` Make target
+from public source and prepares the iOS libraries. With both token steps
+isolated, the exporter reads `runtime-tables.bin` and the rewritten modules,
+checks the module hashes, relocates and patches, then writes the text and
+patch segments before the boot path in `runtime/loader.c`. The new step
+generates the local export manifest for the existing `build_ipa.py` verifier.
+This split has not been run on real assets or Apple Silicon.
 
 The runner only accepts a separate prepared draft in the existing private input
 repository with one fixed-name attachment. It requires the draft ID and

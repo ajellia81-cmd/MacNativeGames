@@ -37,15 +37,14 @@ class PrivateRouteTest(unittest.TestCase):
         for index in range(6):
             self.write(route.FONTS + f"{index}.bfttf")
         for module in ("main", "sdk", "subsdk3"):
-            for prefix, suffixes in ((route.REWRITTEN, ("patched.bin", "fixups.tsv")), (route.EXPORTS, ("x0.bin", "x1.bin"))):
-                for suffix in suffixes:
-                    self.write(f"{prefix}{module}.{suffix}")
+            for suffix in ("patched.bin", "fixups.tsv"):
+                self.write(f"{route.REWRITTEN}{module}.{suffix}")
         self.write("display-name", (route.DISPLAY_NAME + "\n").encode())
-        route.make_manifest(self.work)
 
     def test_producer_to_verified_staging_without_raw_files(self):
         self.fixture()
-        excluded = [route.ROMFS + "romfs.bin.00", route.PATCH + "/base.xci", route.SEED + "prod.keys"]
+        excluded = [route.ROMFS + "romfs.bin.00", route.PATCH + "/base.xci", route.SEED + "prod.keys",
+                    route.EXPORTS + "main.x0.bin", "export-manifest.sha256"]
         for name in excluded:
             self.write(name)
         archive = self.root / route.ASSET
@@ -81,12 +80,34 @@ class PrivateRouteTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "blocked|duplicate"):
                     route.unpack(archive, target)
 
-    def test_producer_rejects_altered_export(self):
+    def test_producer_rejects_unpaired_rewritten_module(self):
         self.fixture()
-        self.write(route.EXPORTS + "main.x0.bin", b"changed")
+        route.location(self.work, route.REWRITTEN + "main.fixups.tsv").unlink()
         with patch.object(route, "ICON_SHA", hashlib.sha256(b"fixture").hexdigest()):
-            with self.assertRaisesRegex(ValueError, "module digest"):
+            with self.assertRaisesRegex(ValueError, "module pairs"):
                 route.pack(self.work, self.root / route.ASSET)
+
+    def test_export_passes_only_rewritten_modules_and_tables_to_native_host(self):
+        self.fixture()
+        self.work.joinpath("logs").mkdir()
+
+        def export(command, *, cwd, env, **kwargs):
+            self.assertEqual(command, [cwd / "build/totk-native-v143", route.location(self.work, route.REWRITTEN), "export-ios"])
+            self.assertEqual(env["TOTK_GAME_DATA"], str(route.location(self.work, route.DATA)))
+            self.assertEqual(env["TOTK_RENDER_RES"], "1280x720")
+            self.assertNotIn("TOTK_INSTALLATION_TOKEN", env)
+            self.assertNotIn("TOTK_ROMFS", env)
+            for module in ("main", "sdk", "subsdk3"):
+                for segment in ("x0.bin", "x1.bin"):
+                    self.write(route.EXPORTS + f"{module}.{segment}")
+
+        with patch.dict(route.os.environ, {"TOTK_INSTALLATION_TOKEN": "fixture", "TOTK_ROMFS": "/ignored/image"}):
+            with patch.object(route.subprocess, "run", side_effect=export) as run:
+                route.export_ios(self.work)
+                run.assert_called_once()
+        manifest = route.location(self.work, route.EXPORTS + "export-manifest.json")
+        self.assertEqual(json.loads(manifest.read_text())["version"], "v143")
+        self.assertEqual(self.work.joinpath("export-manifest.sha256").read_text().strip(), route.sha(manifest))
 
     def test_download_scopes_bearer_and_verifies_digest(self):
         redirect = Mock(status=302)

@@ -61,6 +61,11 @@ jobs:
           TOTK_DELIVERY_TOKEN_EXPIRES_AT: ${{ vars.TOTK_DELIVERY_TOKEN_EXPIRES_AT }}
         run: python3 scripts/totk-check-installation.py window
 
+      - name: Set up Python for the pinned build tools
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14'
+
       - name: Prepare only pinned public build tools
         run: |
           umask 077
@@ -80,6 +85,14 @@ jobs:
           python3 scripts/totk-check-installation.py scope
           if ! bash scripts/totk-ios-private-route.sh prepare "$TOTK_WORK" >/dev/null 2>&1; then
             printf '%s\n' 'Private input preparation failed.' >&2
+            exit 1
+          fi
+
+      - name: Export device code from staged modules without credentials
+        run: |
+          umask 077
+          if ! bash scripts/totk-ios-private-route.sh export "$TOTK_WORK" >/dev/null 2>&1; then
+            printf '%s\n' 'Private iOS code export failed.' >&2
             exit 1
           fi
 

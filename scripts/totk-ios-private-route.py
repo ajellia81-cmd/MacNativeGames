@@ -40,7 +40,7 @@ ICON = "tree/build/AppIcon.icns"
 TABLES = ("runtime-tables.bin", "rewriter.txt", "process.txt", "romfs-config.txt", "shared-fonts.txt")
 SEED_METADATA = ("seed-manifest.json", "pso_manifest.tsv", "shader-keys.json")
 REQUIRED = {
-    ICON, "display-name", "export-manifest.sha256", EXPORTS + "export-manifest.json",
+    ICON, "display-name",
     ROMFS + "index.json", ROMFS + "runtime-index.bin", FONTS + "manifest.json",
     PATCH + "/manifest.tsv", *(DATA + name for name in TABLES),
     *(SEED + name for name in SEED_METADATA),
@@ -72,8 +72,6 @@ def allowed(name):
         return False
     if re.fullmatch(REWRITTEN + MODULE + r"\.(?:patched\.bin|fixups\.tsv)", name):
         return True
-    if re.fullmatch(EXPORTS + MODULE + r"\.x[01]\.bin", name):
-        return True
     if re.fullmatch(SEED + r"[^/]+(?:_b\.metal|_b\.json|\.variants)", name):
         return True
     if re.fullmatch(FONTS + r"[^/]+\.bfttf", name):
@@ -98,24 +96,12 @@ def verify_staged(work, names):
     require(any(n.startswith(PATCH + "-out/") and n.endswith("/manifest.tsv") for n in names), "missing output overlays")
     require(location(work, "display-name").read_text(encoding="utf-8").rstrip("\n") == DISPLAY_NAME, "wrong display name")
     require(sha(location(work, ICON)) == ICON_SHA, "wrong approved icon digest")
-    manifest = location(work, EXPORTS + "export-manifest.json")
-    digest = location(work, "export-manifest.sha256").read_text(encoding="ascii").strip()
-    require(HEX.fullmatch(digest) and sha(manifest) == digest, "wrong export manifest digest")
-    record = json.loads(manifest.read_text())
-    require(record.get("version") == "v143", "wrong export version")
-    modules = {"main", "sdk"} | {
-        f"subsdk{i}" for i in range(10) if f"{REWRITTEN}subsdk{i}.patched.bin" in names
-    }
-    for prefix, field, suffixes in (
-        (EXPORTS, "files", ("x0.bin", "x1.bin")),
-        (REWRITTEN, "rewritten", ("patched.bin", "fixups.tsv")),
-    ):
-        expected = {f"{module}.{suffix}" for module in modules for suffix in suffixes}
-        digests = record[field]
-        require(set(digests) == expected, "wrong export module set")
-        for name in expected:
-            full = prefix + name
-            require(full in names and sha(location(work, full)) == digests[name], "wrong export module digest")
+    names_by_suffix = [
+        {name.removeprefix(REWRITTEN).removesuffix(suffix) for name in names
+         if name.startswith(REWRITTEN) and name.endswith(suffix)}
+        for suffix in (".patched.bin", ".fixups.tsv")
+    ]
+    require({"main", "sdk"} <= names_by_suffix[0] == names_by_suffix[1], "incomplete rewritten module pairs")
 
 
 def unpack(archive, work):
@@ -242,6 +228,11 @@ def setup(work, port):
     with src.deps.locked():
         tools = src.deps.build_tools(("meson", "ninja", "cmake"))
     src.build_device_translator(tree, logs)
+    src.codec_libraries("macos")
+    # This target links a host from the pinned public source only. The
+    # runtime-v143 target would also try to build tables from player data.
+    src.run(["make", f"-j{os.cpu_count() or 4}", "build/totk-native-v143"],
+            logs / "export-host.log", cwd=tree, env=os.environ.copy())
     (work / "tools-path").write_text(str(tools) + "\n")
 
 
@@ -317,11 +308,32 @@ def make_manifest(work):
     location(work, "export-manifest.sha256").write_text(sha(manifest) + "\n", encoding="ascii")
 
 
+def export_ios(work):
+    tree = work / "source-work" / "totk"
+    host = tree / "build/totk-native-v143"
+    rewritten = location(work, REWRITTEN)
+    exports = location(work, EXPORTS)
+    exports.mkdir()
+    # The loader reads tables and rewritten modules, patches and exports
+    # them, then returns before boot or RomFS access. Do not give it tokens,
+    # key paths, inherited application overrides or original game archives.
+    environment = {name: os.environ[name] for name in ("PATH", "HOME", "TMPDIR") if name in os.environ}
+    environment.update(
+        TOTK_GAME_DATA=str(location(work, DATA)),
+        TOTK_EXPORT_IOS=str(exports),
+        TOTK_RENDER_RES="1280x720",
+    )
+    with (work / "logs" / "export-ios.log").open("xb") as log:
+        subprocess.run([host, rewritten, "export-ios"], cwd=tree, env=environment,
+                       stdout=log, stderr=subprocess.STDOUT, check=True)
+    make_manifest(work)
+
+
 def collect(work):
     # Select directories from a fresh producer tree. Ignore excluded material,
     # including any nearby original containers, rather than archiving the tree.
     candidates = set(REQUIRED)
-    for prefix in (REWRITTEN, EXPORTS, SEED, FONTS, PATCH, PATCH + "-out"):
+    for prefix in (REWRITTEN, SEED, FONTS, PATCH, PATCH + "-out"):
         for path in location(work, prefix).rglob("*"):
             name = (PurePosixPath(prefix) / path.relative_to(location(work, prefix))).as_posix()
             if allowed(name):
@@ -357,7 +369,7 @@ def pack(work, output):
 
 
 def produce(args):
-    require(sys.platform == "darwin" and os.uname().machine == "arm64", "the pinned native exporter needs private Apple Silicon")
+    require(sys.platform == "darwin" and os.uname().machine == "arm64", "the current startup shader translator needs Apple Silicon")
     require(sha(args.icon) == ICON_SHA, "wrong approved icon")
     work = args.work
     require(not (work / "source-work").exists() and not (work / "exported-text").exists(), "producer work must be fresh")
@@ -372,42 +384,51 @@ def produce(args):
     src.check_package(args.base, "totk", "base")
     version, update = src.identify_update(tree, args.update, args.keys, logs)
     require(version == "v143", "wrong update version")
-    src.codec_libraries("macos")
     env = dict(os.environ)
     src.step_code(tree, update, args.keys, env, logs, version=version)
     src.step_data(tree, args.base, args.keys, logs, firmware=args.firmware, update=True)
     src.step_update_data(tree, args.base, update, args.keys, logs, version=version)
     src.step_shaders(tree, logs, version=version)
-    src.make_runtime(tree, version, logs, env)
-    exports = location(work, EXPORTS)
-    exports.mkdir()
-    src.run([tree / "build/totk-native-v143", tree / "rewritten/v143", "export-ios"],
-            logs / "export-ios.log", cwd=tree, env=dict(env, TOTK_EXPORT_IOS=str(exports), TOTK_RENDER_RES="1280x720"))
-    shutil.copyfile(args.icon, location(work, ICON))
+    src.make_game_data(tree, version, logs, env)
+    pack_prepared(work, args.icon, args.output)
+
+
+def pack_prepared(work, icon, output):
+    require(sha(icon) == ICON_SHA, "wrong approved icon")
+    target = location(work, ICON)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if icon != target:
+        with icon.open("rb") as source, target.open("xb") as staged:
+            shutil.copyfileobj(source, staged)
     location(work, "display-name").write_text(DISPLAY_NAME + "\n", encoding="utf-8")
-    make_manifest(work)
-    print(pack(work, args.output))
+    print(pack(work, output))
 
 
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("setup", "prepare", "deliver", "produce"):
+    for name in ("setup", "prepare", "export", "deliver", "produce", "pack"):
         sub = commands.add_parser(name)
         sub.add_argument("work", type=lambda p: Path(p).resolve())
         if name in ("setup", "produce"):
             sub.add_argument("port", type=lambda p: Path(p).resolve())
-        if name == "produce":
-            for option in ("base", "update", "keys", "firmware", "icon", "output"):
+        if name in ("produce", "pack"):
+            options = ("base", "update", "keys", "firmware", "icon", "output") if name == "produce" else ("icon", "output")
+            for option in options:
                 sub.add_argument("--" + option, required=True, type=lambda p: Path(p).resolve())
     args = parser.parse_args()
     os.umask(0o077)
     require(args.work.is_dir(), "missing work directory")
     if args.command == "setup":
         setup(args.work, args.port)
-    elif args.command == "produce":
+    elif args.command == "export":
+        export_ios(args.work)
+    elif args.command in ("produce", "pack"):
         require("GITHUB_ACTIONS" not in os.environ, "producer must stay outside GitHub Actions")
-        produce(args)
+        if args.command == "produce":
+            produce(args)
+        else:
+            pack_prepared(args.work, args.icon, args.output)
     else:
         token = os.environ.pop("TOTK_INSTALLATION_TOKEN")
         repo_id = int(os.environ["TOTK_EXPECTED_REPOSITORY_ID"])
