@@ -69,3 +69,16 @@ python3.14 tools/prepare_totk_ios_linux.py --work "$PRIVATE_WORK" \
 
 The finished work tree is the input to the `pack` command in PR #1. Its
 allowlist excludes the retained source assets, logs, firmware and keys.
+
+## Probe the existing release route
+
+The separate `tools/probe_totk_release_range.py` requires the existing
+input reader app's one-repository installation token, supplied to the
+private Linux process as `TOTK_INPUT_INSTALLATION_TOKEN` by the approved
+issuer. Supply the approved identifiers locally as `TOTK_INPUT_REPOSITORY`
+and `TOTK_INPUT_RELEASE_ID`. It checks the draft attachment metadata, then requests only bytes
+0 through 31 of its first split volume. The probe requires HTTP 206 and
+an exact Content-Range. If the server offers a full response, the probe
+closes it without reading its body. The byte contents, token, attachment
+names and signed redirect are never printed or saved. It cannot run in
+GitHub Actions and does not accept keys or write a download.
