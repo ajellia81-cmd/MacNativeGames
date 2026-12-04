@@ -5,9 +5,13 @@ from contextlib import contextmanager
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import sys
 from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'games/totk/scripts'))
+from release_volume_reader import read_validated_range
 
 API = 'api.github.com'
 ASSET_HOSTS = {'release-assets.githubusercontent.com', 'objects.githubusercontent.com',
@@ -45,17 +49,11 @@ def api_json(path, headers, stage):
 
 
 def read_exact_range(reply, size):
-    if reply.status != 206:
-        raise ProbeError(f'Range request: HTTP {reply.status}; response body skipped')
-    if reply.getheader('Content-Range') != f'bytes 0-{LENGTH - 1}/{size}':
-        raise ProbeError('Range request: unexpected Content-Range')
-    encoding = reply.getheader('Content-Encoding')
-    if encoding not in (None, 'identity') or reply.getheader('Content-Length') != str(LENGTH):
-        raise ProbeError('Range request: unexpected response framing')
-    data = reply.read(LENGTH)
-    if len(data) != LENGTH:
-        raise ProbeError('Range request: short response')
-    return len(data)
+    try:
+        payload, _ = read_validated_range(reply, 0, LENGTH, size)
+    except (ValueError, OSError) as error:
+        raise ProbeError(str(error)) from None
+    return len(payload)
 
 
 def probe(token, repository, release):
@@ -107,7 +105,7 @@ def main():
     if not release.isdecimal():
         raise ProbeError('Expected the approved repository and release identifiers')
     amount = probe(token, repository, int(release))
-    print(f'HTTP 206 verified: {amount} bytes read and discarded')
+    print(f'HTTP 206 and strong attachment validator verified: {amount} bytes read and discarded')
 
 
 if __name__ == '__main__':

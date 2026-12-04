@@ -76,8 +76,9 @@ input reader app's one-repository installation token, supplied to the
 private Linux process as `TOTK_INPUT_INSTALLATION_TOKEN` by the approved
 issuer. Supply the approved identifiers locally as `TOTK_INPUT_REPOSITORY`
 and `TOTK_INPUT_RELEASE_ID`. It checks the draft attachment metadata, then requests only bytes
-0 through 31 of its first split volume. The probe requires HTTP 206 and
-an exact Content-Range. If the server offers a full response, the probe
+0 through 31 of its first split volume. The probe requires HTTP 206,
+the exact Content-Range, and a strong ETag through the runtime reader's
+same response validator. If the server offers a full response, the probe
 closes it without reading its body. The byte contents, token, attachment
 names and signed redirect are never printed or saved. It cannot run in
 GitHub Actions and does not accept keys or write a download.
@@ -109,3 +110,12 @@ An offline fixture exercised this input through libarchive, the native
 socket bridge and the selection CLI, with zero locally downloaded volumes.
 Real range responses, validator availability, transfer time and disk
 headroom for the real selected files have yet to be measured.
+
+Each streamed merge pass and the aggregate run report elapsed seconds,
+requested compressed blocks, accepted compressed bytes, cache hits,
+decoded bytes and decoder restarts. These counters go to standard error
+so the result JSON stays stable. They exclude metadata and HTTP headers.
+They reveal repeated decoding and transport on distant backward seeks
+without printing attachment names, signed URLs, tokens or file contents.
+Measure the real totals before deciding whether the job fits the existing
+one-hour credential window.

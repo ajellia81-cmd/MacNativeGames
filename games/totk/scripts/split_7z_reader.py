@@ -106,6 +106,7 @@ class RangeVolumeSource:
         self.fetch = read_range
         self.cached = None
         self.data = b''
+        self.requested_blocks = self.received_bytes = self.cache_hits = 0
 
     def seek(self, offset, whence):
         self.position = bounded_seek(offset, whence, self.position, self.ends[-1])
@@ -121,10 +122,14 @@ class RangeVolumeSource:
         if self.cached != key:
             length = min(self.block, self.ends[index + 1] - self.ends[index] - start)
             self.close()
+            self.requested_blocks += 1
             data = self.fetch(index, start, length)
             if len(data) != length:
                 raise OSError('Short split-volume block')
             self.cached, self.data = key, data
+            self.received_bytes += length
+        else:
+            self.cache_hits += 1
         inside = offset - start
         size = min(len(buffer), len(self.data) - inside)
         buffer[:size] = memoryview(self.data)[inside:inside + size]
@@ -227,6 +232,13 @@ class Split7zMember:
                 raise ValueError('Expected exactly one archive member')
             self.finished = True
         return bytes(data)
+
+    def transfer_counts(self):
+        if not isinstance(self.source, RangeVolumeSource):
+            return None
+        return dict(requested_blocks=self.source.requested_blocks,
+                    accepted_compressed_bytes=self.source.received_bytes, cache_hits=self.source.cache_hits,
+                    decoded_bytes=self.decoded_bytes, decoder_restarts=self.restarts)
 
     def close(self):
         if self.archive is not None:

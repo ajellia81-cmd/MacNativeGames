@@ -48,6 +48,24 @@ def get_json(path, headers):
         raise ValueError('Invalid private release metadata JSON') from None
 
 
+def read_validated_range(reply, start, length, size, validator=None):
+    if reply.status != 206:
+        raise ValueError(f'Range request: HTTP {reply.status}; response body skipped')
+    end = start + length - 1
+    if reply.getheader('Content-Range') != f'bytes {start}-{end}/{size}':
+        raise ValueError('Range request: unexpected Content-Range')
+    tag = reply.getheader('ETag') or ''
+    if not ETAG.fullmatch(tag) or (validator is not None and tag != validator):
+        raise ValueError('Range request: strong attachment validator missing or changed')
+    if (reply.getheader('Content-Length') != str(length)
+            or reply.getheader('Content-Encoding') not in (None, 'identity')):
+        raise ValueError('Range request: unexpected response framing')
+    data = read_body(reply, length)
+    if len(data) != length:
+        raise OSError('Range request: short response')
+    return data, tag
+
+
 class ReleaseVolumeReader:
     def __init__(self, manifest, token):
         repo, release, planned = (manifest.get(key) for key in ('repository', 'release_id', 'volumes'))
@@ -108,18 +126,7 @@ class ReleaseVolumeReader:
             headers['If-Range'] = self.etags[volume]
 
         def read(reply):
-            if reply.status != 206:
-                raise ValueError(f'Private byte range returned HTTP {reply.status}; body skipped')
-            tag = reply.getheader('ETag') or ''
-            if not ETAG.fullmatch(tag) or self.etags.get(volume, tag) != tag:
-                raise ValueError('Private attachment strong validator missing or changed')
-            if (reply.getheader('Content-Range') != f'bytes {start}-{end}/{size}'
-                    or reply.getheader('Content-Length') != str(length)
-                    or reply.getheader('Content-Encoding') not in (None, 'identity')):
-                raise ValueError('Invalid private byte-range framing')
-            body = read_body(reply, length)
-            if len(body) != length:
-                raise OSError('Short private byte range')
+            body, tag = read_validated_range(reply, start, length, size, self.etags.get(volume))
             self.etags[volume] = tag
             return body
 

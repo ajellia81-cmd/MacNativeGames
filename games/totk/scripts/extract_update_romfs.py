@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from threading import Thread
 from extract_exefs import (load_keys, container_entries, common_tickets, nca_inventory,
                            program_nca, record_offset, require)
@@ -136,6 +137,14 @@ def pipe_merge(command, environment, log_path, failure_log, read, inherited=()):
     return value
 
 
+def report_range_cost(phase, reader, before, started):
+    after = reader.transfer_counts()
+    if after is not None:
+        counts = {name: count - before.get(name, 0) for name, count in after.items()}
+        print(json.dumps(dict(phase=phase, seconds=round(time.monotonic() - started, 3), **counts)),
+              file=sys.stderr, flush=True)
+
+
 def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
           stream_selection=None, expected_size=None, expected_hash=None, base_reader=None, shader_list=None):
     require(not output.exists(), 'Output exists')
@@ -219,8 +228,14 @@ def merge(base, update, keys_path, hactool, output, *, base_romfs=None,
             # stream, both IVFC checks and the selected payloads are verified.
             def stream_pass(name, read):
                 _, base_record, _ = inputs[0]
-                with base_bridge(base_reader, record_offset(base_record), base_record['size'], environment) as (env, fds):
-                    return pipe_merge(command, env, tmp/name, failure_log, read, fds)
+                started = time.monotonic()
+                before = base_reader.transfer_counts() if isinstance(base_reader, Split7zMember) else None
+                try:
+                    with base_bridge(base_reader, record_offset(base_record), base_record['size'], environment) as (env, fds):
+                        return pipe_merge(command, env, tmp/name, failure_log, read, fds)
+                finally:
+                    if before is not None:
+                        report_range_cost(name.removesuffix('.log'), base_reader, before, started)
 
             files = stream_pass('index-merge.log', lambda stream: scan(stream, expected_size, expected_hash))
             names = set(stream_selection)
@@ -287,6 +302,7 @@ def main():
     if args.shader_selection is not None and selection is None:
         parser.error('--shader-selection requires --stream-selection')
     remote = args.base_7z_release_manifest
+    started = time.monotonic()
     if remote is not None and ('GITHUB_ACTIONS' in os.environ or args.base != Path('-') or args.base_7z_volume):
         parser.error('private release input needs - and is available only outside GitHub Actions')
     using_archive = bool(args.base_7z_member or args.base_7z_size is not None or args.base_7z_volume or remote)
@@ -318,10 +334,14 @@ def main():
         base = Split7zMember([args.base, *args.base_7z_volume], args.base_7z_member, args.base_7z_size)
     else:
         base = nullcontext(None)
-    with base as reader:
-        merge(args.base, args.update, args.keys, args.hactool, args.output, base_romfs=args.base_romfs,
-              stream_selection=selection, expected_size=args.expected_size, expected_hash=args.expected_sha256,
-              base_reader=reader, shader_list=args.shader_selection)
+    try:
+        with base as reader:
+            merge(args.base, args.update, args.keys, args.hactool, args.output, base_romfs=args.base_romfs,
+                  stream_selection=selection, expected_size=args.expected_size, expected_hash=args.expected_sha256,
+                  base_reader=reader, shader_list=args.shader_selection)
+    finally:
+        if remote is not None:
+            report_range_cost('total', base, {}, started)
 
 
 if __name__ == '__main__':

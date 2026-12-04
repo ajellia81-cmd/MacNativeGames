@@ -69,8 +69,8 @@ class ReleaseTransport(unittest.TestCase):
     def test_200_changed_tag_and_wrong_range_stop_before_body(self):
         for status, fields, error in [
             (200, {}, 'body skipped'),
-            (206, {'ETag': '"new"'}, 'validator'),
-            (206, {'ETag': '"tag"', 'Content-Range': 'bytes 1-2/100', 'Content-Length': '2'}, 'framing'),
+            (206, {'ETag': '"new"', 'Content-Range': 'bytes 0-1/100'}, 'validator'),
+            (206, {'ETag': '"tag"', 'Content-Range': 'bytes 1-2/100', 'Content-Length': '2'}, 'Content-Range'),
         ]:
             with self.subTest(status=status, fields=fields):
                 reader = self.reader()
@@ -108,3 +108,5 @@ class ReleaseTransport(unittest.TestCase):
         self.assertEqual(out[:2], b'cd')
         self.assertEqual(calls[-1], (1, 0, 4))
         self.assertLessEqual(len(source.data), 4)
+        self.assertEqual(source.requested_blocks, len(calls))
+        self.assertEqual(source.received_bytes, sum(length for _, _, length in calls))

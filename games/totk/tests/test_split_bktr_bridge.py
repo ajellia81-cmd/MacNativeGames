@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'scripts'))
 import test_split_7z_reader as archive_fixture
@@ -105,6 +106,11 @@ def run(remote=False):
             _,offset,size=entries[0]
             file.seek(offset)
             assert file.read(1) in (b'S',b'U')
+            if remote and isinstance(file, merger.Split7zMember):
+                file.seek(0x100)
+                assert file.read(4) == b'HEAD'
+                file.seek(offset)
+                assert file.read(1) == b'S'
             hdr=bytearray(0xc00)
             hdr[0x404]=4
             return [({'nca_offset':offset,'size':size},hdr)]
@@ -134,6 +140,7 @@ def run(remote=False):
         def rename(path, target):
             peaks.append(allocated(job))
             return old_rename(path, target)
+        telemetry = io.StringIO()
         with ExitStack() as stack:
             for target, name, replacement in (
                 (Path, 'rename', rename),
@@ -144,10 +151,17 @@ def run(remote=False):
             ):
                 stack.enter_context(patch.object(target, name, replacement))
             if remote:
+                stack.enter_context(redirect_stderr(telemetry))
                 stack.enter_context(patch.dict(os.environ, {'TOTK_INPUT_INSTALLATION_TOKEN': 'fixture-token'}))
                 stack.enter_context(patch.object(merger, 'ReleaseVolumeReader', side_effect=lambda *_: FixtureRemote()))
             merger.main()
         if remote:
+            metrics = [json.loads(line) for line in telemetry.getvalue().splitlines()]
+            assert [row['phase'] for row in metrics] == ['index-merge', 'selection-merge', 'total']
+            assert metrics[-1]['requested_blocks'] == len(requests)
+            assert metrics[-1]['accepted_compressed_bytes'] == sum(n for _, _, n in requests)
+            assert metrics[-1]['decoder_restarts'] >= 1
+            print(json.dumps(metrics))
             assert len({index for index, _, _ in requests}) > 1
             assert not list(job.rglob('*.7z.*'))
             print(f'Range transport: {len(requests)} reads, max {max(n for _, _, n in requests)} bytes per read.')

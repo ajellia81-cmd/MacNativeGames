@@ -39,7 +39,7 @@ class ReleaseRange(unittest.TestCase):
 
     def test_redirect_forwards_range_without_credentials(self):
         redirect = self.reply(302, {'Location': 'https://release-assets.githubusercontent.com/test?fixture'})
-        partial = self.reply(206, {'Content-Range': 'bytes 0-31/1000', 'Content-Length': '32'}, b'x' * 32)
+        partial = self.reply(206, {'Content-Range': 'bytes 0-31/1000', 'Content-Length': '32', 'ETag': '"fixture"'}, b'x' * 32)
         self.assertEqual(self.run_probe(redirect, partial), 32)
         self.assertEqual(self.calls[0][1], f'/repos/{REPOSITORY}/releases/assets/1')
         self.assertEqual(self.calls[0][2]['Authorization'], 'Bearer fixture-token')
@@ -59,6 +59,18 @@ class ReleaseRange(unittest.TestCase):
         with self.assertRaisesRegex(probe.ProbeError, 'unexpected Content-Range'):
             self.run_probe(wrong_range)
         wrong_range.read.assert_not_called()
+
+    def test_missing_or_weak_validator_skips_body(self):
+        for tag in (None, 'W/"fixture"'):
+            with self.subTest(tag=tag):
+                self.calls.clear()
+                headers = {'Content-Range': 'bytes 0-31/1000', 'Content-Length': '32'}
+                if tag is not None:
+                    headers['ETag'] = tag
+                reply = self.reply(206, headers)
+                with self.assertRaisesRegex(probe.ProbeError, 'strong attachment validator'):
+                    self.run_probe(reply)
+                reply.read.assert_not_called()
 
     def test_foreign_redirect_is_not_followed(self):
         redirect = self.reply(302, {'Location': 'https://fixture.invalid/file'})
