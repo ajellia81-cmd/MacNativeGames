@@ -148,6 +148,32 @@ class PrivateRouteTest(unittest.TestCase):
                 route.prepare(self.work, "fake", 1, 42, "0" * 64)
             self.assertEqual(api.call_count, 3)
 
+    def test_read_only_route_requires_pinned_published_private_release(self):
+        tag = "totk-ios-v143-prepared-fixture"
+        repository = dict(full_name=route.INPUT, id=1, private=True)
+        release = dict(id=42, draft=False, tag_name=tag, published_at="2000-01-01T00:00:00Z")
+        asset = dict(id=7, name=route.ASSET, size=1, state="uploaded")
+        with patch.object(route, "require_space"), patch.object(route, "export_space", return_value=0):
+            with patch.object(route, "api", side_effect=[repository, release, [asset]]) as api, \
+                    patch.object(route, "download_prepared") as download, patch.object(route, "unpack"):
+                route.prepare(self.work, "fake", 1, 42, "a" * 64, published_tag=tag)
+                self.assertEqual([call.args[1] for call in api.call_args_list], ["GET"] * 3)
+                download.assert_called_once()
+            for repo, record in (
+                (dict(repository, private=False), release),
+                (repository, dict(release, draft=True)),
+                (repository, dict(release, id=43)),
+                (repository, dict(release, tag_name="another-tag")),
+                (repository, dict(release, published_at=None)),
+            ):
+                with self.subTest(repo=repo, record=record), \
+                        patch.object(route, "api", side_effect=[repo, record]) as api, \
+                        patch.object(route, "download_prepared") as download:
+                    with self.assertRaises(ValueError):
+                        route.prepare(self.work, "fake", 1, 42, "a" * 64, published_tag=tag)
+                    self.assertLessEqual(api.call_count, 2)
+                    download.assert_not_called()
+
     def test_multipart_pack_and_stage_without_persisting_downloaded_parts(self):
         self.fixture()
         icon_hash = hashlib.sha256(b"fixture").hexdigest()
