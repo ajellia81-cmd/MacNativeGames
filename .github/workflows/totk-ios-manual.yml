@@ -26,7 +26,7 @@ jobs:
       vars.TOTK_PRIVATE_ROUTE_READY == 'true'
     environment: totk-ios-manual
     runs-on: macos-26
-    timeout-minutes: 50
+    timeout-minutes: 120
     env:
       TOTK_PUBLIC_METAL_BYTES: ${{ vars.TOTK_PUBLIC_METAL_BYTES }}
       TOTK_PUBLIC_XCODE_BYTES: ${{ vars.TOTK_PUBLIC_XCODE_BYTES }}
@@ -132,7 +132,8 @@ jobs:
           fi
 
       - name: Compile Metal and remove the cold-run compiler cache
-        run: bash scripts/totk-ios-private-route.sh metal "$TOTK_WORK" "$GITHUB_WORKSPACE/port-source"
+        timeout-minutes: 100
+        run: exec bash scripts/totk-ios-private-route.sh metal "$TOTK_WORK" "$GITHUB_WORKSPACE/port-source"
 
       - name: Link and stage the iOS app
         run: bash scripts/totk-ios-private-route.sh link "$TOTK_WORK" "$GITHUB_WORKSPACE/port-source"

@@ -164,14 +164,28 @@ def public_budgets():
     return values
 
 
-def guarded_run(command, work, phase, budget, *, cwd, env, log):
+def terminate_guarded_process(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def guarded_run(command, work, phase, budget, *, cwd, env, log, metal_progress=False):
+    previous_sigterm = signal.signal(signal.SIGTERM, terminate_guarded_process)
+    try:
+        run_with_disk_guard(command, work, phase, budget, cwd=cwd, env=env, log=log,
+                            metal_progress=metal_progress)
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+
+
+def run_with_disk_guard(command, work, phase, budget, *, cwd, env, log, metal_progress):
     require_space(work, phase, budget, report=True)
     before = shutil.disk_usage(work).free
     # Preserve headroom if unrelated disk users or the compiler consume more
     # than expected. This is a sampling guard, not a filesystem quota.
     stop_at = max(STOP_RESERVE, before - budget)
     lowest = before
-    with log.open("xb") as stream:
+    next_progress = 1000
+    with log.open("xb") as stream, log.open("rb") as progress:
         with subprocess.Popen(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT,
                               start_new_session=True) as child:
             try:
@@ -182,6 +196,15 @@ def guarded_run(command, work, phase, budget, *, cwd, env, log):
                     try:
                         result = child.wait(timeout=0.25)
                     except subprocess.TimeoutExpired:
+                        if metal_progress:
+                            for line in iter(lambda: progress.readline(4096), b""):
+                                match = re.fullmatch(rb"compiled ([0-9]{1,6})/([0-9]{1,6}) iOS metallibs\n", line)
+                                if match is None:
+                                    continue
+                                done, total = map(int, match.groups())
+                                if next_progress <= done <= total:
+                                    print(f"Metal progress: {done}/{total} metallibs", flush=True)
+                                    next_progress = (done // 1000 + 1) * 1000
                         continue
                     lowest = min(lowest, shutil.disk_usage(work).free)
                     if lowest < stop_at:
@@ -539,7 +562,7 @@ def compile_metal(work, port):
     shutil.copytree(source, generated)
     guarded_run([tree / ".venv/bin/python", port / "games/totk/ios/tools/compile_seed.py", generated, "iphoneos"],
                 work, "Metal compiler scratch", budget, cwd=tree, env=build_environment(work, port),
-                log=work / "logs" / "iphoneos-shaders.log")
+                log=work / "logs" / "iphoneos-shaders.log", metal_progress=True)
     manifest = generated / "seed-manifest.json"
     record = json.loads(manifest.read_text())
     record.update(ios_source_manifest_sha256=sha(source / "seed-manifest.json"), ios_sdk="iphoneos")
