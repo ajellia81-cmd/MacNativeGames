@@ -40,7 +40,7 @@ jobs:
       - name: Check out the pinned public iOS port
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c133d1fff0df8e980abd2fd00b44c62532f3c64f
+          ref: 895a024da76ed337fbc6799fb56478c24c90ee08
           path: port-source
           persist-credentials: false
 
@@ -98,9 +98,14 @@ jobs:
           TOTK_INSTALLATION_TOKEN: ${{ steps.input-token.outputs.token }}
           TOTK_EXPECTED_REPOSITORY_ID: ${{ vars.TOTK_INPUT_REPOSITORY_ID }}
           TOTK_PREPARED_RELEASE_ID: ${{ vars.TOTK_PREPARED_RELEASE_ID }}
+          TOTK_PREPARED_RELEASE_TAG: ${{ vars.TOTK_PREPARED_RELEASE_TAG }}
           TOTK_PREPARED_SHA256: ${{ vars.TOTK_PREPARED_SHA256 }}
         run: |
           umask 077
+          if [[ ! "$TOTK_PREPARED_RELEASE_TAG" =~ ^totk-ios-v143-prepared-[A-Za-z0-9][A-Za-z0-9.-]{0,48}$ ]]; then
+            printf '%s\n' 'The prepared release tag is missing or invalid.' >&2
+            exit 1
+          fi
           if [[ "$EXPECTED_INPUT_APP" != true ]]; then
             printf '%s\n' 'Unexpected input app identity.' >&2
             exit 1

@@ -20,7 +20,7 @@ import tempfile
 import zipfile
 from urllib.parse import urlencode, urlsplit
 
-PIN = "c133d1fff0df8e980abd2fd00b44c62532f3c64f"
+PIN = "895a024da76ed337fbc6799fb56478c24c90ee08"
 OWNER = "ajellia81-cmd"
 INPUT = f"{OWNER}/totk-ios-private-inputs"
 OUTPUT = f"{OWNER}/totk-ios-private-build"
@@ -359,13 +359,23 @@ def download_prepared(token, assets, digest, archive):
     require(sha(archive) == digest, "reconstructed prepared archive digest mismatch")
 
 
-def prepare(work, token, repo_id, release_id, digest):
+def prepare(work, token, repo_id, release_id, digest, *, published_tag=None):
     require(release_id > 0 and release_id != RAW_RELEASE and HEX.fullmatch(digest), "expected a pinned prepared release")
     require_space(work, "Before reading the prepared attachment metadata", 0)
     verify_repository(token, INPUT, repo_id)
     endpoint = f"/repos/{INPUT}/releases/{release_id}"
     release = api(token, "GET", endpoint, 200)
-    require(release.get("id") == release_id and release.get("draft") is True, "expected a separate prepared draft")
+    if published_tag is None:
+        require(release.get("id") == release_id and release.get("draft") is True,
+                "expected a separate prepared draft")
+    else:
+        require(
+            re.fullmatch(r"totk-ios-v143-prepared-[A-Za-z0-9][A-Za-z0-9.-]{0,48}", published_tag) and
+            release.get("id") == release_id and release.get("tag_name") == published_tag and
+            release.get("draft") is False and isinstance(release.get("published_at"), str) and
+            bool(release["published_at"]),
+            "expected the dedicated prepared release in the verified private repository",
+        )
     assets, total = prepared_assets(api(token, "GET", endpoint + f"/assets?per_page={MAX_PARTS + 1}", 200))
     archive = work / ASSET
     require_space(work, "Prepared archive download", allocated(total, allocation_unit(work)), report=True)
@@ -820,7 +830,9 @@ def main():
         token = os.environ.pop("TOTK_INSTALLATION_TOKEN")
         repo_id = int(os.environ["TOTK_EXPECTED_REPOSITORY_ID"])
         if args.command == "prepare":
-            prepare(args.work, token, repo_id, int(os.environ["TOTK_PREPARED_RELEASE_ID"]), os.environ["TOTK_PREPARED_SHA256"])
+            prepare(args.work, token, repo_id, int(os.environ["TOTK_PREPARED_RELEASE_ID"]),
+                    os.environ["TOTK_PREPARED_SHA256"],
+                    published_tag=os.environ.get("TOTK_PREPARED_RELEASE_TAG"))
         else:
             deliver(args.work, token, repo_id, os.environ["GITHUB_RUN_ID"])
 
