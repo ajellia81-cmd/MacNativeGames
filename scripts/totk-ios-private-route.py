@@ -360,23 +360,36 @@ def download_prepared(token, assets, digest, archive):
 
 
 def prepare(work, token, repo_id, release_id, digest, *, published_tag=None):
-    require(release_id > 0 and release_id != RAW_RELEASE and HEX.fullmatch(digest), "expected a pinned prepared release")
+    require(HEX.fullmatch(digest), "expected a pinned prepared archive digest")
+    if release_id is not None:
+        require(type(release_id) is int and release_id > 0 and release_id != RAW_RELEASE,
+                "expected a pinned prepared release")
+    if published_tag is None:
+        require(release_id is not None, "expected a pinned prepared release")
+    else:
+        require(re.fullmatch(r"totk-ios-v143-prepared-[A-Za-z0-9][A-Za-z0-9.-]{0,48}", published_tag),
+                "expected a pinned prepared release tag")
     require_space(work, "Before reading the prepared attachment metadata", 0)
     verify_repository(token, INPUT, repo_id)
-    endpoint = f"/repos/{INPUT}/releases/{release_id}"
-    release = api(token, "GET", endpoint, 200)
+    releases = f"/repos/{INPUT}/releases"
     if published_tag is None:
+        release = api(token, "GET", f"{releases}/{release_id}", 200)
         require(release.get("id") == release_id and release.get("draft") is True,
                 "expected a separate prepared draft")
     else:
+        release = api(token, "GET", f"{releases}/tags/{published_tag}", 200)
+        resolved_id = release.get("id")
         require(
-            re.fullmatch(r"totk-ios-v143-prepared-[A-Za-z0-9][A-Za-z0-9.-]{0,48}", published_tag) and
-            release.get("id") == release_id and release.get("tag_name") == published_tag and
-            release.get("draft") is False and isinstance(release.get("published_at"), str) and
-            bool(release["published_at"]),
-            "expected the dedicated prepared release in the verified private repository",
+            type(resolved_id) is int and resolved_id > 0 and resolved_id != RAW_RELEASE and
+            release_id in (None, resolved_id) and release.get("tag_name") == published_tag and
+            release.get("draft") is False and release.get("prerelease") is True and
+            isinstance(release.get("published_at"), str) and bool(release["published_at"]),
+            "expected the dedicated prepared prerelease in the verified private repository",
         )
-    assets, total = prepared_assets(api(token, "GET", endpoint + f"/assets?per_page={MAX_PARTS + 1}", 200))
+        release_id = resolved_id
+    assets, total = prepared_assets(api(token, "GET", f"{releases}/{release_id}/assets?per_page={MAX_PARTS + 1}", 200))
+    if published_tag is not None and len(assets) == 1 and assets[0]["name"] == ASSET:
+        require(assets[0].get("digest") == f"sha256:{digest}", "prepared archive metadata digest mismatch")
     archive = work / ASSET
     require_space(work, "Prepared archive download", allocated(total, allocation_unit(work)), report=True)
     try:
@@ -830,7 +843,8 @@ def main():
         token = os.environ.pop("TOTK_INSTALLATION_TOKEN")
         repo_id = int(os.environ["TOTK_EXPECTED_REPOSITORY_ID"])
         if args.command == "prepare":
-            prepare(args.work, token, repo_id, int(os.environ["TOTK_PREPARED_RELEASE_ID"]),
+            configured_id = os.environ.get("TOTK_PREPARED_RELEASE_ID")
+            prepare(args.work, token, repo_id, int(configured_id) if configured_id else None,
                     os.environ["TOTK_PREPARED_SHA256"],
                     published_tag=os.environ.get("TOTK_PREPARED_RELEASE_TAG"))
         else:

@@ -151,17 +151,21 @@ class PrivateRouteTest(unittest.TestCase):
     def test_read_only_route_requires_pinned_published_private_release(self):
         tag = "totk-ios-v143-prepared-fixture"
         repository = dict(full_name=route.INPUT, id=1, private=True)
-        release = dict(id=42, draft=False, tag_name=tag, published_at="2000-01-01T00:00:00Z")
-        asset = dict(id=7, name=route.ASSET, size=1, state="uploaded")
+        release = dict(id=42, draft=False, prerelease=True, tag_name=tag, published_at="2000-01-01T00:00:00Z")
+        asset = dict(id=7, name=route.ASSET, size=1, state="uploaded", digest="sha256:" + "a" * 64)
         with patch.object(route, "require_space"), patch.object(route, "export_space", return_value=0):
             with patch.object(route, "api", side_effect=[repository, release, [asset]]) as api, \
                     patch.object(route, "download_prepared") as download, patch.object(route, "unpack"):
-                route.prepare(self.work, "fake", 1, 42, "a" * 64, published_tag=tag)
+                route.prepare(self.work, "fake", 1, None, "a" * 64, published_tag=tag)
+                self.assertEqual(api.call_args_list[1].args[2], f"/repos/{route.INPUT}/releases/tags/{tag}")
+                self.assertIn("/releases/42/assets?", api.call_args_list[2].args[2])
                 self.assertEqual([call.args[1] for call in api.call_args_list], ["GET"] * 3)
                 download.assert_called_once()
             for repo, record in (
                 (dict(repository, private=False), release),
                 (repository, dict(release, draft=True)),
+                (repository, dict(release, prerelease=False)),
+                (repository, dict(release, id=route.RAW_RELEASE)),
                 (repository, dict(release, id=43)),
                 (repository, dict(release, tag_name="another-tag")),
                 (repository, dict(release, published_at=None)),
@@ -173,6 +177,11 @@ class PrivateRouteTest(unittest.TestCase):
                         route.prepare(self.work, "fake", 1, 42, "a" * 64, published_tag=tag)
                     self.assertLessEqual(api.call_count, 2)
                     download.assert_not_called()
+            with patch.object(route, "api", side_effect=[repository, release, [dict(asset, digest=None)]]), \
+                    patch.object(route, "download_prepared") as download:
+                with self.assertRaisesRegex(ValueError, "metadata digest mismatch"):
+                    route.prepare(self.work, "fake", 1, None, "a" * 64, published_tag=tag)
+                download.assert_not_called()
 
     def test_multipart_pack_and_stage_without_persisting_downloaded_parts(self):
         self.fixture()
