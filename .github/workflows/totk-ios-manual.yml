@@ -16,6 +16,8 @@ jobs:
     # covers the input and delivery adapter. Environment approval still applies.
     if: >-
       github.repository == 'ajellia81-cmd/MacNativeGames' &&
+      github.repository_id == '1481543852' &&
+      toJSON(github.event.repository.private) == 'false' &&
       github.event_name == 'workflow_dispatch' &&
       github.event.repository.default_branch == 'main' &&
       github.ref == 'refs/heads/main' &&
@@ -32,6 +34,7 @@ jobs:
       - name: Check out the reviewed workflow source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Check out the pinned public iOS port
@@ -56,13 +59,15 @@ jobs:
           work="$(mktemp -d "$RUNNER_TEMP/totk-private.XXXXXXXX")"
           printf 'TOTK_WORK=%s\n' "$work" >> "$GITHUB_ENV"
 
-      # Environment secrets are snapshotted when the job starts. Both tokens
-      # must cover the full job because delivery happens on this same runner.
-      - name: Check the installation token window
+      - name: Check that both app credentials are configured
         env:
-          TOTK_INPUT_TOKEN_EXPIRES_AT: ${{ vars.TOTK_INPUT_TOKEN_EXPIRES_AT }}
-          TOTK_DELIVERY_TOKEN_EXPIRES_AT: ${{ vars.TOTK_DELIVERY_TOKEN_EXPIRES_AT }}
-        run: python3 scripts/totk-check-installation.py window
+          INPUT_APP_CONFIGURED: ${{ vars.TOTK_INPUT_APP_CLIENT_ID != '' && secrets.TOTK_INPUT_APP_PRIVATE_KEY != '' }}
+          DELIVERY_APP_CONFIGURED: ${{ vars.TOTK_DELIVERY_APP_CLIENT_ID != '' && secrets.TOTK_DELIVERY_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [[ "$INPUT_APP_CONFIGURED" != true || "$DELIVERY_APP_CONFIGURED" != true ]]; then
+            printf '%s\n' 'Both private app credentials must be configured.' >&2
+            exit 1
+          fi
 
       - name: Set up Python for the pinned build tools
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
@@ -77,19 +82,41 @@ jobs:
             exit 1
           fi
 
+      - name: Mint the private input installation token
+        id: input-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.TOTK_INPUT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TOTK_INPUT_APP_PRIVATE_KEY }}
+          owner: ajellia81-cmd
+          repositories: totk-ios-private-inputs
+          permission-contents: read
+
       - name: Stage verified private prepared inputs
         env:
-          TOTK_INSTALLATION_TOKEN: ${{ secrets.TOTK_INPUT_INSTALLATION_TOKEN }}
+          EXPECTED_INPUT_APP: ${{ steps.input-token.outputs.app-slug == 'ajellia81-totk-input-reader' }}
+          TOTK_INSTALLATION_TOKEN: ${{ steps.input-token.outputs.token }}
           TOTK_EXPECTED_REPOSITORY_ID: ${{ vars.TOTK_INPUT_REPOSITORY_ID }}
           TOTK_PREPARED_RELEASE_ID: ${{ vars.TOTK_PREPARED_RELEASE_ID }}
           TOTK_PREPARED_SHA256: ${{ vars.TOTK_PREPARED_SHA256 }}
         run: |
           umask 077
+          if [[ "$EXPECTED_INPUT_APP" != true ]]; then
+            printf '%s\n' 'Unexpected input app identity.' >&2
+            exit 1
+          fi
           python3 scripts/totk-check-installation.py scope
           if ! bash scripts/totk-ios-private-route.sh prepare "$TOTK_WORK"; then
             printf '%s\n' 'Private input preparation failed.' >&2
             exit 1
           fi
+
+      # The official action also attempts revocation in its post step.
+      - name: Revoke the private input installation token
+        if: ${{ always() && steps.input-token.outcome == 'success' }}
+        env:
+          TOTK_INSTALLATION_TOKEN: ${{ steps.input-token.outputs.token }}
+        run: python3 scripts/totk-check-installation.py revoke
 
       - name: Export device code from staged modules without credentials
         run: |
@@ -112,17 +139,39 @@ jobs:
 
       # The delivery token is scoped to the private output repository.
       # There is no public artifact or cache.
+      - name: Mint the private delivery installation token
+        id: delivery-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.TOTK_DELIVERY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TOTK_DELIVERY_APP_PRIVATE_KEY }}
+          owner: ajellia81-cmd
+          repositories: totk-ios-private-build
+          permission-contents: write
+
       - name: Deliver the verified IPA privately
         env:
-          TOTK_INSTALLATION_TOKEN: ${{ secrets.TOTK_DELIVERY_INSTALLATION_TOKEN }}
+          EXPECTED_DELIVERY_APP: ${{ steps.delivery-token.outputs.app-slug == 'ajellia81-totk-ipa-delivery' }}
+          TOTK_INSTALLATION_TOKEN: ${{ steps.delivery-token.outputs.token }}
           TOTK_EXPECTED_REPOSITORY_ID: ${{ vars.TOTK_DELIVERY_REPOSITORY_ID }}
         run: |
           umask 077
+          if [[ "$EXPECTED_DELIVERY_APP" != true ]]; then
+            printf '%s\n' 'Unexpected delivery app identity.' >&2
+            exit 1
+          fi
           python3 scripts/totk-check-installation.py scope
           if ! bash scripts/totk-ios-private-route.sh deliver "$TOTK_WORK" >/dev/null 2>&1; then
             printf '%s\n' 'Private IPA delivery failed.' >&2
             exit 1
           fi
+
+      # The official action also attempts revocation in its post step.
+      - name: Revoke the private delivery installation token
+        if: ${{ always() && steps.delivery-token.outcome == 'success' }}
+        env:
+          TOTK_INSTALLATION_TOKEN: ${{ steps.delivery-token.outputs.token }}
+        run: python3 scripts/totk-check-installation.py revoke
 
       - name: Remove the temporary private workspace
         if: always()
