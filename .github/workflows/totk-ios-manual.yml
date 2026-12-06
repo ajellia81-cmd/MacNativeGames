@@ -2,6 +2,11 @@ name: TOTK 1.4.3 private IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      allow_cold_metal:
+        description: Allow one cold Metal compile if verified reuse is unavailable
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,9 +50,15 @@ jobs:
           persist-credentials: false
 
       - name: Check Apple tools and private route
+        env:
+          TOTK_COMPILED_METAL_SHA256: ${{ vars.TOTK_COMPILED_METAL_SHA256 }}
         run: |
           test "${RUNNER_DEBUG:-0}" != 1
           test "$(uname -m)" = arm64
+          if [[ "${{ inputs.allow_cold_metal }}" != true && -z "${TOTK_COMPILED_METAL_SHA256:-}" ]]; then
+            printf '%s\n' 'A verified private Metal archive is required for a reuse-only run.' >&2
+            exit 1
+          fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk iphoneos --find metal >/dev/null
@@ -100,6 +111,7 @@ jobs:
           TOTK_PREPARED_RELEASE_ID: ${{ vars.TOTK_PREPARED_RELEASE_ID }}
           TOTK_PREPARED_RELEASE_TAG: ${{ vars.TOTK_PREPARED_RELEASE_TAG }}
           TOTK_PREPARED_SHA256: ${{ vars.TOTK_PREPARED_SHA256 }}
+          TOTK_COMPILED_METAL_SHA256: ${{ vars.TOTK_COMPILED_METAL_SHA256 }}
         run: |
           umask 077
           if [[ ! "$TOTK_PREPARED_RELEASE_TAG" =~ ^totk-ios-v143-prepared-[A-Za-z0-9][A-Za-z0-9.-]{0,48}$ ]]; then
@@ -131,8 +143,10 @@ jobs:
             exit 1
           fi
 
-      - name: Compile Metal and remove the cold-run compiler cache
+      - name: Reuse verified Metal libraries or compile them
         timeout-minutes: 100
+        env:
+          TOTK_ALLOW_COLD_METAL: ${{ inputs.allow_cold_metal }}
         run: exec bash scripts/totk-ios-private-route.sh metal "$TOTK_WORK" "$GITHUB_WORKSPACE/port-source"
 
       - name: Link and stage the iOS app
