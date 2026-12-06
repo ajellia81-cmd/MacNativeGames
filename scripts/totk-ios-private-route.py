@@ -21,6 +21,7 @@ import zipfile
 from urllib.parse import urlencode, urlsplit
 
 PIN = "895a024da76ed337fbc6799fb56478c24c90ee08"
+NATIVE_PORT_PATCH_SHA256 = "cca0e749385ef01f2387ba28a955f9f20bca99bd2b39ba05d61f284de120b726"
 OWNER = "ajellia81-cmd"
 INPUT = f"{OWNER}/totk-ios-private-inputs"
 OUTPUT = f"{OWNER}/totk-ios-private-build"
@@ -47,6 +48,9 @@ DATA = "tree/build/game-data/v143/"
 SEED = "tree/build/shader-seed/v143/"
 ROMFS = "tree/extracted/v143/romfs/"
 PATCH = "tree/extracted/v143/romfs-patches"
+NATIVE_SIZE = "2868x1320"
+NATIVE_HEAP_OVERLAY = f"{PATCH}-out/{NATIVE_SIZE}-scene-{NATIVE_SIZE}"
+NATIVE_HEAPDEF = "System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs"
 FONTS = "tree/extracted/firmware/shared-fonts/"
 REWRITTEN = "tree/rewritten/v143/"
 EXPORTS = "exported-text/"
@@ -107,7 +111,12 @@ def verify_staged(work, names):
     require(REQUIRED <= names, "incomplete prepared input set")
     require(sum(n.endswith(".bfttf") for n in names) == 6, "expected six verified shared fonts")
     require(any(n.startswith(SEED) and n.endswith("_b.metal") for n in names), "missing shader sources")
-    require(any(n.startswith(PATCH + "-out/") and n.endswith("/manifest.tsv") for n in names), "missing output overlays")
+    require({f"{NATIVE_HEAP_OVERLAY}/{file}" for file in ("manifest.tsv", "overlay.json", NATIVE_HEAPDEF)} <= names,
+            "missing 2868x1320 canvas and scene heap overlay")
+    overlay = json.loads(location(work, NATIVE_HEAP_OVERLAY + "/overlay.json").read_text(encoding="utf-8"))
+    require(overlay.get("version") == "v143" and overlay.get("size") == NATIVE_SIZE
+            and overlay.get("scene") == NATIVE_SIZE and overlay.get("extra_kib") == 446464,
+            "wrong native canvas and scene heap budget")
     require(location(work, "display-name").read_text(encoding="utf-8").rstrip("\n") == DISPLAY_NAME, "wrong display name")
     require(sha(location(work, ICON)) == ICON_SHA, "wrong approved icon digest")
     names_by_suffix = [
@@ -426,6 +435,12 @@ def prepare(work, token, repo_id, release_id, digest, *, published_tag=None):
 def upstream(port):
     head = subprocess.check_output(["git", "-C", port, "rev-parse", "HEAD"], text=True).strip()
     require(head == PIN, "wrong public source commit")
+    patch = Path(__file__).resolve().with_name("totk-ios-native-docked.patch")
+    require(sha(patch) == NATIVE_PORT_PATCH_SHA256, "wrong reviewed native iOS patch")
+    git = ["git", "-C", port]
+    require(not subprocess.check_output([*git, "status", "--porcelain"]), "public checkout must be clean")
+    subprocess.run([*git, "apply", "--check", patch], check=True)
+    subprocess.run([*git, "apply", patch], check=True)
     sys.path.insert(0, str(port))
     import build_app
     return build_app
@@ -537,7 +552,11 @@ def export_ios(work):
     environment.update(
         TOTK_GAME_DATA=str(location(work, DATA)),
         TOTK_EXPORT_IOS=str(exports),
-        TOTK_RENDER_RES="1280x720",
+        TOTK_OPERATION_MODE="docked",
+        TOTK_IOS_NATIVE_DOCKED="1",
+        TOTK_OUTPUT_RES=NATIVE_SIZE,
+        TOTK_RENDER_RES=NATIVE_SIZE,
+        TOTK_FIXED_RES="1",  # The native scene stays at 2868x1320 instead of dropping to a lower tier.
         TMPDIR=str(work / "tmp"),
     )
     guarded_run([host, rewritten, "export-ios"], work, "Device code export", budget,
@@ -606,6 +625,33 @@ def link_app(work, port):
                  "--app-name", DISPLAY_NAME, "--bundle-id", "org.macnativegames.totk"],
                 work, "Xcode scratch, app resource and compiled seed copies", budget,
                 cwd=tree, env=build_environment(work, port), log=work / "logs" / "public-link.log")
+
+    apply_iphone_original_graphics_package(output / "TOTK.app")
+
+
+def apply_iphone_original_graphics_package(app):
+    """Set the display policy and omit ignored graphics rows in this unsigned iPhone package."""
+    info_path = app / "Info.plist"
+    info = plistlib.loads(info_path.read_bytes())
+    info["MNGiPhoneOriginalGraphics"] = True
+    info_path.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
+
+    settings_path = app / "Settings.bundle" / "Root.plist"
+    settings = plistlib.loads(settings_path.read_bytes())
+    graphics_keys = {"TOTK_PICTURE_PROFILE", "TOTK_METALFX", "TOTK_DOCKED",
+                     "TOTK_DOCKED_SCENE", "TOTK_OUTPUT_RES", "TOTK_RENDER_RES", "TOTK_TAA", "TOTK_ASPECT"}
+    groups = [[]]
+    for row in settings["PreferenceSpecifiers"]:
+        if row.get("Type") == "PSGroupSpecifier":
+            groups.append([])
+        groups[-1].append(row)
+    rows = []
+    for group in groups:
+        retained = [row for row in group if row.get("Key") not in graphics_keys]
+        if len(retained) == len(group) or any(row.get("Type") != "PSGroupSpecifier" for row in retained):
+            rows.extend(retained)
+    settings["PreferenceSpecifiers"] = rows
+    settings_path.write_bytes(plistlib.dumps(settings))
 
 
 def verify_app(app):

@@ -32,9 +32,11 @@ class PrivateRouteTest(unittest.TestCase):
             self.write(name)
         for name in (
             route.SEED + "test_b.metal", route.SEED + "test_b.json", route.SEED + "test.variants",
-            route.PATCH + "-out/1280x720/manifest.tsv",
+            route.NATIVE_HEAP_OVERLAY + "/manifest.tsv", route.NATIVE_HEAP_OVERLAY + "/" + route.NATIVE_HEAPDEF,
         ):
             self.write(name)
+        self.write(route.NATIVE_HEAP_OVERLAY + "/overlay.json",
+                   json.dumps(dict(version="v143", size=route.NATIVE_SIZE, scene=route.NATIVE_SIZE, extra_kib=446464)).encode())
         for index in range(6):
             self.write(route.FONTS + f"{index}.bfttf")
         for module in ("main", "sdk", "subsdk3"):
@@ -81,6 +83,13 @@ class PrivateRouteTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "blocked|duplicate"):
                     route.unpack(archive, target)
 
+    def test_producer_rejects_inadequate_native_heap_budget(self):
+        self.fixture()
+        self.write(route.NATIVE_HEAP_OVERLAY + "/overlay.json",
+                   json.dumps(dict(version="v143", size=route.NATIVE_SIZE, scene=route.NATIVE_SIZE, extra_kib=0)).encode())
+        with self.assertRaisesRegex(ValueError, "native canvas and scene heap budget"):
+            route.pack(self.work, self.root / route.ASSET)
+
     def test_producer_rejects_unpaired_rewritten_module(self):
         self.fixture()
         route.location(self.work, route.REWRITTEN + "main.fixups.tsv").unlink()
@@ -95,7 +104,10 @@ class PrivateRouteTest(unittest.TestCase):
         def export(command, work, phase, budget, *, cwd, env, **kwargs):
             self.assertEqual(command, [cwd / "build/totk-native-v143", route.location(self.work, route.REWRITTEN), "export-ios"])
             self.assertEqual(env["TOTK_GAME_DATA"], str(route.location(self.work, route.DATA)))
-            self.assertEqual(env["TOTK_RENDER_RES"], "1280x720")
+            self.assertEqual(env["TOTK_RENDER_RES"], "2868x1320")
+            self.assertEqual(env["TOTK_OUTPUT_RES"], "2868x1320")
+            self.assertEqual(env["TOTK_FIXED_RES"], "1")
+            self.assertEqual(env["TOTK_OPERATION_MODE"], "docked")
             self.assertNotIn("TOTK_INSTALLATION_TOKEN", env)
             self.assertNotIn("TOTK_ROMFS", env)
             for module in ("main", "sdk", "subsdk3"):

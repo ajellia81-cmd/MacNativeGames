@@ -1,0 +1,353 @@
+--- a/games/totk/ios/Sources/main.m
++++ b/games/totk/ios/Sources/main.m
+@@ -601,6 +601,31 @@
+     }
+ #endif
+ #ifndef GAME_NS2
++    if (totk_iphone_original_graphics()) {
++        int fps = totk_iphone_original_frame_rate();
++        setenv("TOTK_IOS_DRAWABLE_H", "0", 1);
++        setenv("TOTK_OPERATION_MODE", "docked", 1);
++        setenv("TOTK_IOS_NATIVE_DOCKED", "1", 1);
++        setenv("TOTK_OUTPUT_RES", "2868x1320", 1);
++        setenv("TOTK_RENDER_RES", "2868x1320", 1);
++        setenv("TOTK_FIXED_RES", "1", 1);
++        setenv("TOTK_MFX_UPSCALE", "0", 1);
++        setenv("TOTK_MFX_OUTPUT", "0", 1);
++        setenv("TOTK_TAA", "0", 1);
++        unsetenv("TOTK_ASPECT");
++        if (fps == 30) {
++            setenv("TOTK_PHONE_FPS", "30", 1);
++            unsetenv("DM_PRESENT_HZ");
++        } else {
++            unsetenv("TOTK_PHONE_FPS");
++            setenv("DM_PRESENT_HZ", "60", 1);
++        }
++        runtime_phone_fps_set(fps);
++        CGSize pixels = UIScreen.mainScreen.nativeBounds.size;
++        fprintf(stderr, "[totk] iPhone docked graphics: native drawable %.0fx%.0f, native scene 2868x1320, %d fps target\n",
++                MAX(pixels.width, pixels.height), MIN(pixels.width, pixels.height), fps);
++        return;
++    }
+     pp_profile profile; pp_metalfx mfx;
+     pp_picture pic = totk_current_picture(&profile, &mfx);
+     pp_env env;
+--- a/games/totk/ios/Sources/picture_settings.h
++++ b/games/totk/ios/Sources/picture_settings.h
+@@ -30,6 +30,8 @@
+ /* What the game will use: an unknown profile is Performance, Custom without a saved combination is Performance's
+    values, an unknown MetalFX value is Off. */
+ pp_picture totk_current_picture(pp_profile *profile, pp_metalfx *mfx);
++BOOL totk_iphone_original_graphics(void); /* selected by the dedicated iPhone package */
++int totk_iphone_original_frame_rate(void);
+ BOOL totk_has_custom_picture(void);                       /* a Custom combination is saved (TOTK_CUSTOM_MODE) */
+ void totk_choose_profile(pp_profile p);                   /* TOTK_PICTURE_PROFILE */
+ void totk_save_custom_picture(const pp_picture *p);       /* TOTK_CUSTOM_* and the profile "custom" */
+--- a/games/totk/ios/Sources/picture_settings.m
++++ b/games/totk/ios/Sources/picture_settings.m
+@@ -1,8 +1,21 @@
+ #import "picture_settings.h"
+ #import <UIKit/UIKit.h>
+ #include <stdio.h>
++#include "port_features.h"
+ 
+ static NSUserDefaults *defaults(void) { return NSUserDefaults.standardUserDefaults; }
++
++BOOL totk_iphone_original_graphics(void) {
++#if defined(TOTK_GAME_V143) && !defined(GAME_BOTW) && !SHELL_PORT
++    return [[NSBundle.mainBundle objectForInfoDictionaryKey:@"MNGiPhoneOriginalGraphics"] boolValue];
++#else
++    return NO;
++#endif
++}
++
++int totk_iphone_original_frame_rate(void) {
++    return [[defaults() stringForKey:@"TOTK_PHONE_FPS"] isEqualToString:@"30"] ? 30 : 60;
++}
+ 
+ BOOL totk_has_custom_picture(void) { return [defaults() stringForKey:@"TOTK_CUSTOM_MODE"] != nil; }
+ 
+@@ -69,7 +82,6 @@
+             .mfx_upscale = [stored[@"TOTK_MFX_UPSCALE"] boolValue],
+             .taa = [stored[@"TOTK_TAA"] boolValue],
+             .aspect = text(@"TOTK_ASPECT").UTF8String,
+-#include "port_features.h"
+ #if !defined(GAME_BOTW) && !defined(TOTK_GAME_V143) && !SHELL_PORT
+             .totk_old = 1,   /* 1.0 and 1.2.1: the handheld scene without a size was 1280x720 */
+ #endif
+--- a/games/totk/ios/Sources/start_screen.m
++++ b/games/totk/ios/Sources/start_screen.m
+@@ -65,7 +65,9 @@
+         _picture.selectedSegmentIndex=[size isEqualToString:@"960x540"]?0:[size isEqualToString:@"1280x720"]?1:[size isEqualToString:@"1920x1080"]?2:3;
+     }
+     _fps = [[UISegmentedControl alloc] initWithItems:@[@"30 fps", @"60 fps"]];
+-    _fps.selectedSegmentIndex = [[d stringForKey:@"TOTK_PHONE_FPS"] isEqualToString:@"30"] ? 0 : 1;
++    BOOL originalGraphics = totk_iphone_original_graphics();
++    _fps.selectedSegmentIndex = originalGraphics ? (totk_iphone_original_frame_rate() == 30 ? 0 : 1)
++                                                  : ([[d stringForKey:@"TOTK_PHONE_FPS"] isEqualToString:@"30"] ? 0 : 1);
+     for (UISegmentedControl *s in @[_picture, _fps]) {
+         s.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+         [s.widthAnchor constraintEqualToConstant:(_hasScene || _hasResolution) && s == _picture ? 420 : 340].active = YES;   // picture presets need the room
+@@ -73,10 +75,10 @@
+     }
+     UIStackView *pictureRow = [self row:T(@"画面", @"Picture") control:_picture];
+     UIStackView *fpsRow = [self row:T(@"帧率", @"Frame rate") control:_fps];
+-    _hasPicture = _hasResolution || [self settingsPaneHas:@"TOTK_DOCKED"];
++    _hasPicture = !originalGraphics && (_hasResolution || [self settingsPaneHas:@"TOTK_DOCKED"]);
+     /* Tears of the Kingdom and Breath of the Wild (user 2026-11-17): the picture
+        profiles, a line on what the chosen one does, MetalFX on its own row (it never changes the profile), Advanced. */
+-    _hasProfiles = [self settingsPaneHas:@"TOTK_PICTURE_PROFILE"];
++    _hasProfiles = !originalGraphics && [self settingsPaneHas:@"TOTK_PICTURE_PROFILE"];
+     UIStackView *profileRow = nil, *metalfxRow = nil;
+     UILabel *mfxNote = nil;
+     if (_hasProfiles) {
+@@ -120,7 +122,14 @@
+     }
+ 
+     UILabel *note = [UILabel new];
+-    if (_hasResolution)
++    if (originalGraphics) {
++        CGSize pixels = UIScreen.mainScreen.nativeBounds.size;
++        BOOL ko = [NSLocale.preferredLanguages.firstObject hasPrefix:@"ko"];
++        NSString *format = ko ? @"화면 출력 %.0f×%.0f · 3D 렌더링 2868×1320\nSwitch 독 모드 그래픽"
++                              : T(@"屏幕输出 %.0f×%.0f · 3D 渲染 2868×1320\nSwitch 底座模式画质",
++                                  @"%.0f×%.0f output · 2868×1320 3D rendering\nSwitch docked graphics");
++        note.text = [NSString stringWithFormat:format, MAX(pixels.width, pixels.height), MIN(pixels.width, pixels.height)];
++    } else if (_hasResolution)
+         note.text = T(@"默认 540p（960×540）。自定义宽×高可在这里或“设置”App 中修改。保留原始贴图及完整 mip。",
+                       @"540p (960×540) by default. Enter a custom width × height here or in Settings. Original textures and full mip chains are preserved.");
+     else if (_hasScene)
+@@ -145,6 +154,7 @@
+     NSMutableArray<UIView *> *rows = [NSMutableArray arrayWithObject:title];
+     if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) [rows insertObject:icon atIndex:0];
+     if (_hasProfiles) [rows addObjectsFromArray:@[profileRow, _profileNote, metalfxRow, mfxNote, _advanced, _start]];
++    else if (originalGraphics) [rows addObjectsFromArray:@[note, fpsRow, _start]];
+     else [rows addObjectsFromArray:_hasPicture ? @[pictureRow, fpsRow, note, _start] : @[fpsRow, _start]];
+     _controls = _hasProfiles ? @[_profile, _metalfx, _advanced, _start] : _hasPicture ? @[_picture, _fps, _start] : @[_fps, _start];
+     _row = (NSInteger)_controls.count - 1;   // the focus starts on Play
+@@ -210,6 +220,10 @@
+ 
+ - (void)changed {
+     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
++    if (totk_iphone_original_graphics()) {
++        [d setObject:_fps.selectedSegmentIndex == 0 ? @"30" : @"60" forKey:@"TOTK_PHONE_FPS"];
++        return;
++    }
+     if (_hasResolution) {
+         if(_picture.selectedSegmentIndex>=0 && _picture.selectedSegmentIndex<3) [d setObject:@[@"960x540",@"1280x720",@"1920x1080"][_picture.selectedSegmentIndex] forKey:@"TOTK_OUTPUT_RES"];
+     } else [d setBool:_picture.selectedSegmentIndex >= 1 forKey:@"TOTK_DOCKED"];
+--- a/games/totk/runtime/game_patches_v143.c
++++ b/games/totk/runtime/game_patches_v143.c
+@@ -1631,6 +1631,10 @@
+     fprintf(stderr,"[totk] VR: this app has no headset-shaped 4K / 6K heap overlay (build_app.py VR_BIG_SIZES); the usual sizes\n");
+     return 0;
+ }
++static int ios_native_docked(void) {
++    const char *enabled = getenv("TOTK_IOS_NATIVE_DOCKED");
++    return (TARGET_OS_IPHONE || getenv("TOTK_EXPORT_IOS")) && enabled && !strcmp(enabled, "1");
++}
+ int runtime_output_res(unsigned *w,unsigned *h){
+     static int decided,on;static unsigned cw,ch;
+     if(!decided){
+@@ -1639,7 +1643,9 @@
+            TOTK_OUTPUT_RES says. The iOS export runs these patches on the Mac to make the phone's embedded code
+            (TOTK_EXPORT_IOS), so it follows the same rule: before, auto put the 2560x1440 swapchain into the phone's code,
+            and the phone, which carries the heap overlay in its bundle, reserved 88 MiB more for a picture it never shows. */
+-        if(TARGET_OS_IPHONE||getenv("TOTK_EXPORT_IOS")){
++        if(ios_native_docked()){
++            on=1;cw=2868;ch=1320;output_full_at_start=1;
++        }else if(TARGET_OS_IPHONE||getenv("TOTK_EXPORT_IOS")){
+             on=0;
+             if(e&&*e&&strcmp(e,"0")&&strcmp(e,"auto"))fprintf(stderr,"[totk] TOTK_OUTPUT_RES=%s ignored: iOS shows 720p only\n",e);
+         }else if(vr_active()){
+@@ -1675,10 +1681,11 @@
+  * margin: measured 2026-10-19, a 3440x1440 canvas with a 2580x1080 scene crashed in the allocator (main+0x1c2d20) at
+  * +258 MiB and loaded at +400 MiB. That was before render_res_publish divided out the game's own canvas scaling (the
+  * scene was then about 4620x1935), so for the scene asked for the heaps are now larger than needed: safe, not tight.
+- * The HeapDef overlay (scripts/make_output_res_overlay.py --scene) uses the same formula. Mac only: iOS keeps the
+- * game's own heaps. */
++ * The HeapDef overlay (scripts/make_output_res_overlay.py --scene) uses the same formula. Standard iOS keeps the
++ * game's own heaps; the dedicated 2868x1320 iOS build must stage the matching canvas and scene overlay. */
+ static int render_res(unsigned *w,unsigned *h);
+ int runtime_render_res(unsigned *w,unsigned *h){
++    if(ios_native_docked()){*w=2868;*h=1320;return 1;}
+ #if TARGET_OS_IPHONE
+     (void)w;(void)h;return 0;
+ #else
+@@ -1861,7 +1868,8 @@
+     return 1;
+ }
+ static void patch_render_res(Module *m){
+-    unsigned w=1280,h=720;int set=render_res(&w,&h);
++    unsigned w=1280,h=720;
++    int set=ios_native_docked()?runtime_render_res(&w,&h):render_res(&w,&h);
+ #if !TARGET_OS_IPHONE
+     if(!set)return;   /* Mac (and the iOS export): the game's own size unless asked */
+ #endif
+@@ -1911,7 +1919,13 @@
+     const char *e=getenv("TOTK_FIXED_RES");
+     if(e&&!strcmp(e,"0"))return;   /* default: fixed (zeldaVR) */
+ #if TARGET_OS_IPHONE
+-    if(e&&!strcmp(e,"1"))fprintf(stderr,"[totk] TOTK_FIXED_RES: not available in the embedded build\n");(void)m;
++    if(ios_native_docked()){
++        uint32_t word;
++        memcpy(&word,m->base+0x5848a8,4);
++        if(word!=0x52a7f009)runtime_fail("1.4.3 embedded native fixed-resolution patch mismatch");
++    }else if(e&&!strcmp(e,"1")){
++        fprintf(stderr,"[totk] TOTK_FIXED_RES: not available in the embedded build\n");
++    }
+ #else
+     const uint64_t site=0x5848a8;const uint32_t original=0x2a1703e9,replacement=0x52a7f009;   /* mov w9, w23 -> mov w9, #0x3f800000 */
+     uint32_t word;memcpy(&word,m->base+site,4);
+--- a/games/totk/runtime/movie_host.h
++++ b/games/totk/runtime/movie_host.h
+@@ -31,6 +31,7 @@
+ void movie_host_set_guest(const MovieGuest *api);    /* probe only: use these stand-ins instead of the modules */
+ void *movie_host_entry(int which);                   /* the host implementation of entry `which` (MOVIE_*) */
+ void *runtime_movie_override(const char *name);
++uint64_t movie_host_recent_frame_size(void);        /* last decoder output width / height, or 0 when idle */
+ void movie_host_tick(void);                          /* every present: hand over decoded frames that are due */
+ void movie_host_set_clock(uint64_t (*clock)(void));  /* probe only: a fake clock (ns) for the pacing */
+ #endif
+--- a/games/totk/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m
++++ b/games/totk/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m
+@@ -20277,6 +20277,45 @@
+     totk_uw_wide_ui(pr, dw, di, tw, th, &ux, &uy, &edge, &world, &map_screen);
+ #endif
+     double vx = S.has_vp ? S.vp[0][0] : 0, vw = S.has_vp ? S.vp[0][2] : tw, vy = S.has_vp ? S.vp[0][1] + vo : vo, vh = S.has_vp ? S.vp[0][3] * vs : th * vs;
++#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143)
++    /* On the native canvas, fit a full-viewport VP9 pass before it is composited.
++       Require the decoder's live NV12 dimensions as well as both bound plane formats. */
++    static int native_movie_fit = -1;
++    if (native_movie_fit < 0) {
++        const char *flag = getenv("TOTK_IOS_NATIVE_DOCKED");
++        native_movie_fit = flag && !strcmp(flag, "1");
++    }
++    extern uint64_t movie_host_recent_frame_size(void) __attribute__((weak_import));
++    if (native_movie_fit && movie_host_recent_frame_size && tw == 2868 && th == 1320 && uw_on_canvas()
++        && fabs(vx) <= 1 && fabs(vy) <= 1 && fabs(vw - tw) <= 1 && fabs(vh - th) <= 1) {
++        uint64_t decoded = movie_host_recent_frame_size();
++        unsigned mw = (unsigned)decoded, mh = (unsigned)(decoded >> 32);
++        if (mw && mh && !(mw % 2) && !(mh % 2)) {
++            int has_y = 0, has_uv = 0;
++            registry_lock();
++            for (unsigned slot = 0; slot < 8; slot++) {
++                unsigned tid = (unsigned)(S.tex[1][slot] & 0xfffff);
++                if (!tid || tid >= g_ntreg || !g_treg[tid].ok) continue;
++                const tex_t *plane = &g_treg[tid].t;
++                if (!((plane->d.width == mw && plane->d.height == mh) ||
++                      (plane->d.width == mw / 2 && plane->d.height == mh / 2))) continue;
++                id<MTLTexture> texture = tex_mtl(plane);
++                has_y |= plane->d.width == mw && plane->d.height == mh && texture.pixelFormat == MTLPixelFormatR8Unorm;
++                has_uv |= plane->d.width == mw / 2 && plane->d.height == mh / 2 && texture.pixelFormat == MTLPixelFormatRG8Unorm;
++            }
++            registry_unlock();
++            if (has_y && has_uv) {
++                totk_video_fit(mw, mh, &vx, &vy, &vw, &vh);
++                ux = uy = 1; edge = world = map_screen = 0;
++                static int reported;
++                if (!reported) {
++                    reported = 1;
++                    MLOG("[movie] fitted VP9 planes %ux%u on the native canvas", mw, mh);
++                }
++            }
++        }
++    }
++#endif
+     double ax = edge == -1 ? vx : edge == 1 ? vx + vw : cx, kx = 1 / ux;   // across: x -> ax + (x - ax) * kx (the centre, or a side strip's own edge)
+     if (ux != 1 && (edge == -2 || edge == 2)) {   // the outer side stays at the canvas edge, the inner side goes where the squeeze puts it
+         double X0 = vx + (g_ui2d_box[0] + 1) / 2 * vw, X1 = vx + (g_ui2d_box[1] + 1) / 2 * vw;
+--- a/games/totk/third_party/d2r_gfx/gfx/nvn/totk_ui_squeeze.h
++++ b/games/totk/third_party/d2r_gfx/gfx/nvn/totk_ui_squeeze.h
+@@ -11,3 +11,17 @@
+     *ux = f > 1.001 ? f : 1;
+     *uy = f < 0.999 ? 1 / f : 1;
+ }
++
++/* Fit a decoded video into an existing viewport without cropping or changing its aspect. */
++static inline void totk_video_fit(double movie_w, double movie_h, double *x, double *y, double *w, double *h) {
++    if (movie_w <= 0 || movie_h <= 0 || *w <= 0 || *h <= 0) return;
++    double width = *h * movie_w / movie_h;
++    if (width < *w) {
++        *x += (*w - width) / 2;
++        *w = width;
++    } else {
++        double height = *w * movie_h / movie_w;
++        *y += (*h - height) / 2;
++        *h = height;
++    }
++}
+--- a/shared/runtime/movie_host.c
++++ b/shared/runtime/movie_host.c
+@@ -32,6 +32,7 @@
+ #include "movie_pace.h"
+ #include <arm_neon.h>
+ #include <pthread.h>
++#include <stdatomic.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -45,6 +46,7 @@
+     return NULL;
+ }
+ void movie_host_tick(void) {}
++uint64_t movie_host_recent_frame_size(void) { return 0; }
+ #else
+ #include <vpx/vp8dx.h>
+ #include <vpx/vpx_decoder.h>
+@@ -78,6 +80,14 @@
+ static int negative(void) { if (g_negative < 0) { const char *e = getenv("TOTK_PROBE_NEGATIVE"); g_negative = e ? atoi(e) : 0; } return g_negative; }
+ static uint64_t now_ns(void);
+ static uint64_t (*g_clock)(void) = now_ns;
++static _Atomic uint64_t recent_frame_time;
++static _Atomic uint64_t recent_frame_size;
++uint64_t movie_host_recent_frame_size(void) {
++    const uint64_t last = atomic_load_explicit(&recent_frame_time, memory_order_acquire);
++    const uint64_t now = now_ns();
++    return last && now >= last && now - last < 250000000
++        ? atomic_load_explicit(&recent_frame_size, memory_order_relaxed) : 0;
++}
+ void movie_host_set_clock(uint64_t (*clock)(void)) { g_clock = clock ? clock : now_ns; }
+ /* Breath of the Wild: off by default. The frame pacing holds that game at 30 fps while a movie plays (game_patches_botw.c
+    runtime_game_fps_limit), so it takes every frame at the movie's rate as on the console; dropping late frames left the
+@@ -419,7 +429,13 @@
+     if (index >= 0 && index < OUT_BUFS && m->out_held[index]) {
+         int bytes = m->out_bytes[index]; uint8_t *dst = G.buf_base(buf);
+         if (!bytes) st = ST_OK;
+-        else if (dst && G.buf_capacity(buf) >= (size_t)bytes) { memcpy(dst, m->out[index], (size_t)bytes); G.buf_set_range(buf, 0, bytes); st = ST_OK; }
++        else if (dst && G.buf_capacity(buf) >= (size_t)bytes) {
++            memcpy(dst, m->out[index], (size_t)bytes);
++            G.buf_set_range(buf, 0, bytes);
++            atomic_store_explicit(&recent_frame_size, (uint64_t)(uint32_t)m->h << 32 | (uint32_t)m->w, memory_order_relaxed);
++            atomic_store_explicit(&recent_frame_time, now_ns(), memory_order_release);
++            st = ST_OK;
++        }
+         else LOG("【红】output buffer of %zu bytes for a %d-byte frame", G.buf_capacity(buf), bytes);
+     }
+     pthread_mutex_unlock(&m->mu); return st;
+--- a/tests/test_aspect.c
++++ b/tests/test_aspect.c
+@@ -25,6 +25,15 @@
+     CHECK(aspect_parse("display") == ASPECT_BAD, "display (fitting the window) is gone");
+     const char *bad[] = {"wide", "16:", "16:10x", "1.6 ", "0.4", "9", "1:3", "0:9", "-2", "16:0", "Display"};
+     for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) CHECK(aspect_parse(bad[i]) == ASPECT_BAD, "\"%s\" refused", bad[i]);
++}
++
++static void native_video(void) {
++    double x=0,y=0,w=2868,h=1320;
++    totk_video_fit(1920,1080,&x,&y,&w,&h);
++    CHECK(near(w/h,16.0/9) && near(h,1320) && near(x,(2868-w)/2) && y==0, "native movie keeps the complete source");
++    x=16;y=12;w=1920;h=1080;
++    totk_video_fit(1920,1080,&x,&y,&w,&h);
++    CHECK(x==16 && y==12 && w==1920 && h==1080, "movie already fitted is unchanged");
+ }
+ 
+ static void factors(void) {
+@@ -218,6 +227,7 @@
+ int main(void) {
+     parsing();
+     factors();
++    native_video();
+     steps();
+     sites();
+ #if defined(__aarch64__) && defined(__APPLE__)
