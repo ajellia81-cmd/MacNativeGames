@@ -195,6 +195,105 @@ class PrivateRouteTest(unittest.TestCase):
                     route.prepare(self.work, "fake", 1, None, "a" * 64, published_tag=tag)
                 download.assert_not_called()
 
+    def test_prepare_pins_optional_metal_asset_to_the_same_private_release(self):
+        tag = "totk-ios-v143-prepared-fixture"
+        repository = dict(full_name=route.INPUT, id=1, private=True)
+        release = dict(id=42, draft=False, prerelease=True, tag_name=tag, published_at="2000-01-01T00:00:00Z")
+        prepared = dict(id=7, name=route.ASSET, size=1, state="uploaded", digest="sha256:" + "a" * 64)
+        metal = dict(id=8, name=route.METAL_ASSET, size=17, state="uploaded", digest="sha256:" + "b" * 64)
+        common = (self.work, "fake", 1, None, "a" * 64)
+        for attachment, digest, message in (
+            (metal, "b" * 64, None),
+            (dict(metal, id=7), "b" * 64, "invalid private Metal archive metadata"),
+            (metal, "c" * 64, "invalid private Metal archive metadata"),
+        ):
+            with self.subTest(message=message), patch.object(route, "require_space"), \
+                    patch.object(route, "export_space", return_value=0), patch.object(route, "unpack"), \
+                    patch.object(route, "api", side_effect=[repository, release, [prepared, attachment]]) as api, \
+                    patch.object(route, "download_prepared"), patch.object(route, "download") as download:
+                if message:
+                    with self.assertRaisesRegex(ValueError, message):
+                        route.prepare(*common, published_tag=tag, metal_digest=digest)
+                    download.assert_not_called()
+                else:
+                    route.prepare(*common, published_tag=tag, metal_digest=digest)
+                    download.assert_called_once_with("fake", 8, 17, digest, self.work / route.METAL_ASSET)
+                    self.assertTrue(all(call.args[2].startswith("/repos/" + route.INPUT) for call in api.call_args_list))
+
+    def metal_archive_fixture(self, *, corrupted=False, legacy=False):
+        shader = b"example shader"
+        manifest = self.write(route.SEED + "seed-manifest.json", json.dumps({
+            "chain": "test", "files": {"example_b.metal": hashlib.sha256(shader).hexdigest()},
+        }).encode())
+        self.write(route.SEED + "example_b.metal", shader)
+        compiled = b"example compiled library"
+        provenance = {"prepared_sha256": "a" * 64, "metal_version": "test compiler"}
+        archive = self.work / route.METAL_ASSET
+        members = {
+            "seed-manifest.json": json.dumps({
+                "ios_source_manifest_sha256": route.sha(manifest), "ios_sdk": "iphoneos",
+                "ios_metal_flags": "test flags",
+                "files": {"example_b.metallib": hashlib.sha256(compiled).hexdigest()},
+            }).encode(),
+            "example_b.metallib": b"unexpected" if corrupted else compiled,
+            "example_b.metal": b"ignored duplicate source",
+            "fingerprint.txt": b"f" * 64 + b"\n",
+        }
+        if not legacy:
+            members[route.METAL_PROVENANCE] = json.dumps(provenance).encode()
+        with tarfile.open(archive, "w:gz") as dst:
+            for name, payload in members.items():
+                entry = tarfile.TarInfo(f"TOTK-shader-seed/{name}")
+                entry.size = len(payload)
+                dst.addfile(entry, io.BytesIO(payload))
+        return manifest, provenance, archive, compiled
+
+    def test_compatible_metal_archive_skips_the_compiler(self):
+        _, provenance, archive, compiled = self.metal_archive_fixture()
+        with patch.object(route, "metal_provenance", return_value=provenance), \
+                patch.object(route, "build_environment", return_value={}), patch.object(route, "require_space"), \
+                patch.object(route, "require_reusable_seed") as verify, patch.object(route, "guarded_run") as compile:
+            route.compile_metal(self.work, self.root)
+        compile.assert_not_called()
+        verify.assert_called_once()
+        generated = self.work / "source-work/totk/ios/Gen/totk/shader-seed"
+        self.assertTrue(archive.is_file())
+        self.assertEqual((generated / "example_b.metallib").read_bytes(), compiled)
+        self.assertEqual((generated / "example_b.metal").read_bytes(), b"example shader")
+        self.assertFalse((self.work / "metal-restore").exists())
+
+    def test_metal_archive_rejects_wrong_tools_and_damaged_libraries(self):
+        manifest, provenance, archive, _ = self.metal_archive_fixture(corrupted=True)
+        with patch.object(route, "require_space"):
+            reason = route.restore_metal_archive(self.work, archive, self.work / "different", manifest,
+                                                 dict(provenance, metal_version="different compiler"))
+            self.assertEqual(reason, "Metal compiler, SDK or compile recipe changed")
+            with self.assertRaisesRegex(ValueError, "corrupt private Metal libraries"):
+                route.restore_metal_archive(self.work, archive, self.work / "corrupted", manifest, provenance)
+        self.assertFalse((self.work / "cached-seed-fingerprint").exists())
+
+    def test_unattested_legacy_seed_is_not_reused(self):
+        manifest, provenance, archive, _ = self.metal_archive_fixture(legacy=True)
+        with patch.object(route, "require_space"):
+            self.assertEqual(route.restore_metal_archive(
+                self.work, archive, self.work / "legacy", manifest, provenance
+            ), "archive has no verified compiler provenance")
+
+    def test_package_moves_matching_private_shader_archive_without_recompressing(self):
+        _, _, archive, _ = self.metal_archive_fixture()
+        archived = route.sha(archive)
+        self.write("public-workspace-ready")
+        (self.work / "output/TOTK.app").mkdir(parents=True)
+        self.write("cached-seed-fingerprint", b"f" * 64)
+        self.write("output/TOTK-shader-seed/fingerprint.txt", b"f" * 64 + b"\n")
+        with patch.object(route, "verify_app"), patch.object(route, "write_ipa") as ipa, \
+                patch.object(route, "write_seed_archive") as compress:
+            route.package(self.work)
+        ipa.assert_called_once()
+        compress.assert_not_called()
+        self.assertEqual(route.sha(self.work / "output" / route.METAL_ASSET), archived)
+        self.assertFalse(archive.exists())
+
     def test_multipart_pack_and_stage_without_persisting_downloaded_parts(self):
         self.fixture()
         icon_hash = hashlib.sha256(b"fixture").hexdigest()

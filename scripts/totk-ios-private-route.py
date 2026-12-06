@@ -21,12 +21,14 @@ import zipfile
 from urllib.parse import urlencode, urlsplit
 
 PIN = "895a024da76ed337fbc6799fb56478c24c90ee08"
-NATIVE_PORT_PATCH_SHA256 = "cca0e749385ef01f2387ba28a955f9f20bca99bd2b39ba05d61f284de120b726"
+NATIVE_PORT_PATCH_SHA256 = "64cc8811ced91e0a2a5be845febd7335ae7f4f727ca9b85b08d10e4e740a1cb3"
 OWNER = "ajellia81-cmd"
 INPUT = f"{OWNER}/totk-ios-private-inputs"
 OUTPUT = f"{OWNER}/totk-ios-private-build"
 RAW_RELEASE = 467314777
 ASSET = "totk-v143-prepared.tar.gz"
+METAL_ASSET = "TOTK-shader-seed.tar.gz"
+METAL_PROVENANCE = "metal-build-provenance.json"
 DISPLAY_NAME = "젤다의 전설 티어스 오브 더 킹덤"
 ICON_SHA = "45130d5b99b50f53e63a22702ad8b86364850c6e067c9bc7db9743b88e0fcbc2"
 ASSET_LIMIT = 2 * 1024**3
@@ -391,7 +393,7 @@ def download_prepared(token, assets, digest, archive):
     require(sha(archive) == digest, "reconstructed prepared archive digest mismatch")
 
 
-def prepare(work, token, repo_id, release_id, digest, *, published_tag=None):
+def prepare(work, token, repo_id, release_id, digest, *, published_tag=None, metal_digest=None):
     require(HEX.fullmatch(digest), "expected a pinned prepared archive digest")
     if release_id is not None:
         require(type(release_id) is int and release_id > 0 and release_id != RAW_RELEASE,
@@ -419,7 +421,17 @@ def prepare(work, token, repo_id, release_id, digest, *, published_tag=None):
             "expected the dedicated prepared prerelease in the verified private repository",
         )
         release_id = resolved_id
-    assets, total = prepared_assets(api(token, "GET", f"{releases}/{release_id}/assets?per_page={MAX_PARTS + 1}", 200))
+    assets = api(token, "GET", f"{releases}/{release_id}/assets?per_page={MAX_PARTS + 2}", 200)
+    metal_asset = None
+    if metal_digest is not None:
+        require(published_tag is not None and HEX.fullmatch(metal_digest), "expected a pinned private Metal archive")
+        require(isinstance(assets, list) and all(isinstance(asset, dict) for asset in assets),
+                "invalid private attachment list")
+        matches = [asset for asset in assets if asset.get("name") == METAL_ASSET]
+        require(len(matches) == 1, "expected one private Metal archive attachment")
+        metal_asset = matches[0]
+        assets = [asset for asset in assets if asset is not metal_asset]
+    assets, total = prepared_assets(assets)
     if published_tag is not None and len(assets) == 1 and assets[0]["name"] == ASSET:
         require(assets[0].get("digest") == f"sha256:{digest}", "prepared archive metadata digest mismatch")
     archive = work / ASSET
@@ -429,6 +441,14 @@ def prepare(work, token, repo_id, release_id, digest, *, published_tag=None):
         unpack(archive, work)
     finally:
         archive.unlink(missing_ok=True)
+    (work / "prepared-input.sha256").write_text(digest + "\n", encoding="ascii")
+    if metal_asset is not None:
+        asset_id, size = metal_asset.get("id"), metal_asset.get("size")
+        require(type(asset_id) is int and asset_id > 0 and asset_id not in {asset["id"] for asset in assets}
+                and type(size) is int and 0 < size < ASSET_LIMIT and metal_asset.get("state") == "uploaded"
+                and metal_asset.get("digest") == f"sha256:{metal_digest}", "invalid private Metal archive metadata")
+        require_space(work, "Private Metal archive download", allocated(size, allocation_unit(work)), report=True)
+        download(token, asset_id, size, metal_digest, work / METAL_ASSET)
     require_space(work, "After removing the prepared archive", export_space(work), report=True)
 
 
@@ -572,15 +592,122 @@ def build_environment(work, port):
     return env
 
 
+def metal_provenance(work, compiler, env):
+    def tool(*arguments):
+        return subprocess.check_output(arguments, env=env, stderr=subprocess.DEVNULL).strip()
+
+    xcrun = ("xcrun", "--sdk", "iphoneos")
+    return {
+        "schema": 1,
+        "game_version": "v143",
+        "prepared_sha256": (work / "prepared-input.sha256").read_text(encoding="ascii").strip(),
+        "compile_seed_sha256": sha(compiler),
+        "xcode": tool("xcodebuild", "-version").decode("utf-8"),
+        "sdk": tool(*xcrun, "--show-sdk-version").decode("utf-8"),
+        "sdk_build": tool(*xcrun, "--show-sdk-build-version").decode("utf-8"),
+        "metal_version": tool(*xcrun, "metal", "--version").decode("utf-8"),
+        "metal_tool_sha256": sha(Path(os.fsdecode(tool(*xcrun, "--find", "metal")))),
+        "metallib_tool_sha256": sha(Path(os.fsdecode(tool(*xcrun, "--find", "metallib")))),
+    }
+
+
+def restore_metal_archive(work, archive, root, source_manifest, provenance):
+    """Extract only the expected metallibs from the verified private delivery archive."""
+    source_record = json.loads(source_manifest.read_text(encoding="utf-8"))
+    source_files = source_record["files"]
+    libraries = {name.removesuffix(".metal") + ".metallib" for name in source_files if name.endswith("_b.metal")}
+    require(bool(libraries) and all(SAFE_PART.fullmatch(name) for name in libraries), "invalid source shader manifest")
+    records = {}
+    entries = set()
+    library_digests = {}
+    total = 0
+    block = allocation_unit(work)
+    root.mkdir()
+    with tarfile.open(archive, "r|gz") as compressed:
+        for member in compressed:
+            prefix, _, name = member.name.partition("/")
+            require(prefix == "TOTK-shader-seed" and SAFE_PART.fullmatch(name) and name not in (".", "..")
+                    and member.type == tarfile.REGTYPE and not member.sparse
+                    and 0 <= member.size < ASSET_LIMIT and name not in entries and len(entries) < 250_000,
+                    "invalid private Metal archive member")
+            entries.add(name)
+            total += member.size
+            require(total <= EXPANDED_LIMIT, "private Metal archive expansion exceeds its limit")
+            if name in (METAL_PROVENANCE, "seed-manifest.json", "fingerprint.txt"):
+                limit = (64 if name == "seed-manifest.json" else 1) * MIB
+                require(member.size <= limit, "private Metal archive metadata exceeds its limit")
+                with compressed.extractfile(member) as stream:
+                    records[name] = stream.read()
+            elif name in libraries:
+                require_space(work, "Private Metal library restore", allocated(member.size, block))
+                target = root / name
+                with compressed.extractfile(member) as stream, target.open("xb") as output:
+                    shutil.copyfileobj(stream, output, CHUNK)
+                library_digests[name] = sha(target)
+    if METAL_PROVENANCE not in records:
+        return "archive has no verified compiler provenance"
+    cached = json.loads(records[METAL_PROVENANCE])
+    require(isinstance(cached, dict), "invalid private Metal provenance")
+    if cached != provenance:
+        if cached.get("prepared_sha256") != provenance["prepared_sha256"]:
+            return "prepared input changed"
+        return "Metal compiler, SDK or compile recipe changed"
+    seed = records.get("seed-manifest.json")
+    require(seed is not None, "missing private Metal manifest")
+    manifest = json.loads(seed)
+    require(manifest.get("ios_source_manifest_sha256") == sha(source_manifest)
+            and manifest.get("ios_sdk") == "iphoneos", "wrong source or SDK in private Metal manifest")
+    archive_files = manifest.get("files")
+    require(library_digests.keys() == libraries and isinstance(archive_files, dict)
+            and all(archive_files.get(name) == digest for name, digest in library_digests.items()),
+            "incomplete or corrupt private Metal libraries")
+    # Runtime packaging adds its own file list. Start the link from the original
+    # authenticated source manifest and reconstruct the compiler's record.
+    source_record["files"] = source_files | library_digests
+    source_record.update(ios_source_manifest_sha256=sha(source_manifest), ios_sdk="iphoneos",
+                         ios_metallibs=len(libraries), ios_metal_flags=manifest["ios_metal_flags"])
+    (root / "seed-manifest.json").write_text(json.dumps(source_record, indent=2) + "\n", encoding="utf-8")
+    fingerprint = records.get("fingerprint.txt", b"").strip().decode("ascii")
+    if HEX.fullmatch(fingerprint):
+        (work / "cached-seed-fingerprint").write_text(fingerprint, encoding="ascii")
+    return None
+
+
 def compile_metal(work, port):
     tree = work / "source-work" / "totk"
     source = location(work, SEED)
     generated = tree / "ios/Gen/totk/shader-seed"
+    compiler = port / "games/totk/ios/tools/compile_seed.py"
+    env = build_environment(work, port)
+    provenance = metal_provenance(work, compiler, env)
+    (work / METAL_PROVENANCE).write_text(json.dumps(provenance, sort_keys=True) + "\n", encoding="utf-8")
+    archive = work / METAL_ASSET
+    if archive.is_file():
+        candidate = work / "metal-restore"
+        try:
+            reason = restore_metal_archive(work, archive, candidate, source / "seed-manifest.json", provenance)
+            if reason is None:
+                require_space(work, "Reused Metal seed source copy", copy_space(source, work), report=True)
+                shutil.copytree(source, generated)
+                for file in candidate.iterdir():
+                    file.replace(generated / file.name)
+                require_reusable_seed(port, source, generated)
+                print("Metal libraries reused from verified private archive.", flush=True)
+                return
+        finally:
+            shutil.rmtree(candidate, ignore_errors=True)
+            if not (work / "cached-seed-fingerprint").is_file():
+                archive.unlink()
+    else:
+        reason = "no private Metal archive configured"
+    require(os.environ.get("TOTK_ALLOW_COLD_METAL") == "true",
+            f"Metal reuse unavailable: {reason}. Cold compile requires an explicit workflow input.")
+    print(f"Metal compilation required: {reason}.", flush=True)
     budget = public_budgets()["METAL"]
     require_space(work, "Metal source copy and compiler scratch", copy_space(source, work) + budget, report=True)
     shutil.copytree(source, generated)
-    guarded_run([tree / ".venv/bin/python", port / "games/totk/ios/tools/compile_seed.py", generated, "iphoneos"],
-                work, "Metal compiler scratch", budget, cwd=tree, env=build_environment(work, port),
+    guarded_run([tree / ".venv/bin/python", compiler, generated, "iphoneos"],
+                work, "Metal compiler scratch", budget, cwd=tree, env=env,
                 log=work / "logs" / "iphoneos-shaders.log", metal_progress=True)
     manifest = generated / "seed-manifest.json"
     record = json.loads(manifest.read_text())
@@ -741,7 +868,21 @@ def package(work):
         if path.exists():
             shutil.rmtree(path)
     write_ipa(work, app, output / "TOTK.ipa")
-    write_seed_archive(work, seed_root, output / "TOTK-shader-seed.tar.gz")
+    cached = work / METAL_ASSET
+    fingerprint = work / "cached-seed-fingerprint"
+    generated_fingerprint = seed_root / "fingerprint.txt"
+    if (cached.is_file() and fingerprint.is_file() and generated_fingerprint.is_file()
+            and fingerprint.read_text(encoding="ascii") == generated_fingerprint.read_text(encoding="ascii").strip()):
+        asset_size(cached)
+        cached.replace(output / METAL_ASSET)
+        shutil.rmtree(seed_root)
+        print("Unchanged private shader seed archive reused.", flush=True)
+    else:
+        cached.unlink(missing_ok=True)
+        provenance = work / METAL_PROVENANCE
+        if provenance.is_file():
+            shutil.copyfile(provenance, seed_root / METAL_PROVENANCE)
+        write_seed_archive(work, seed_root, output / METAL_ASSET)
     (work / "ipa-verified").touch(exist_ok=False)
 
 
@@ -915,7 +1056,8 @@ def main():
             configured_id = os.environ.get("TOTK_PREPARED_RELEASE_ID")
             prepare(args.work, token, repo_id, int(configured_id) if configured_id else None,
                     os.environ["TOTK_PREPARED_SHA256"],
-                    published_tag=os.environ.get("TOTK_PREPARED_RELEASE_TAG"))
+                    published_tag=os.environ.get("TOTK_PREPARED_RELEASE_TAG"),
+                    metal_digest=os.environ.get("TOTK_COMPILED_METAL_SHA256") or None)
         else:
             deliver(args.work, token, repo_id, os.environ["GITHUB_RUN_ID"])
 
