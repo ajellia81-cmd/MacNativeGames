@@ -742,6 +742,33 @@ def require_reusable_seed(port, source, generated):
         sys.path.pop(0)
 
 
+def report_link_failure(logs):
+    """Report fixed stage labels and public source locations, never raw private log text."""
+    phases = (
+        ("ios-icon.log", "icon preparation"),
+        ("iphoneos-dependencies.log", "iOS dependencies"),
+        ("xcodegen.log", "project generation"),
+        ("xcodebuild-ios.log", "Xcode compile or link"),
+        ("ios-entitlements.log", "entitlements or app staging"),
+        ("shader-list.log", "shader list or final staging"),
+    )
+    last = next(((name, phase) for name, phase in reversed(phases) if (logs / name).is_file()), None)
+    print(f"iOS build failed during {last[1] if last else 'initial app preparation'}.", file=sys.stderr)
+    if last and last[0] == "xcodebuild-ios.log":
+        public_sources = {"main.m", "frontend_ios.m", "hle_nvn.c", "nvn_mtl.m",
+                          "totk_shader_rt.m", "hud_panel.inc"}
+        locations = set()
+        with (logs / last[0]).open(errors="replace") as stream:
+            for line in stream:
+                match = re.match(r"^/[^:\n]*/([A-Za-z0-9_.-]+):([1-9][0-9]{0,6}):([1-9][0-9]{0,4}): (?:fatal )?error:", line)
+                if match and match[1] in public_sources:
+                    locations.add(match.groups())
+                    if len(locations) >= 12:
+                        break
+        for source, line, column in sorted(locations):
+            print(f"Public source diagnostic: {source}:{line}:{column}", file=sys.stderr)
+
+
 def link_app(work, port):
     tree = work / "source-work" / "totk"
     generated = tree / "ios/Gen/totk/shader-seed"
@@ -756,13 +783,17 @@ def link_app(work, port):
     require(sha(location(work, ICON)) == ICON_SHA, "wrong approved icon digest")
     resources = sum(copy_space(location(work, prefix), work) for prefix in (DATA, ROMFS, PATCH, PATCH + "-out", FONTS))
     budget = (public_budgets()["XCODE"] + copy_space(generated, work) + resources)
-    guarded_run([tree / ".venv/bin/python", port / "games/totk/ios/tools/build_ipa.py",
-                 "--tree", tree, "--out", output / "TOTK.app", "--logs", work / "logs",
-                 "--version", "v143", "--platform", "ios", "--image-outside", "--device-gpu", "none",
-                 "--exported-text", exports, "--exported-text-manifest-sha256", digest,
-                 "--app-name", DISPLAY_NAME, "--bundle-id", "org.macnativegames.totk"],
-                work, "Xcode scratch, app resource and compiled seed copies", budget,
-                cwd=tree, env=build_environment(work, port), log=work / "logs" / "public-link.log")
+    try:
+        guarded_run([tree / ".venv/bin/python", port / "games/totk/ios/tools/build_ipa.py",
+                     "--tree", tree, "--out", output / "TOTK.app", "--logs", work / "logs",
+                     "--version", "v143", "--platform", "ios", "--image-outside", "--device-gpu", "none",
+                     "--exported-text", exports, "--exported-text-manifest-sha256", digest,
+                     "--app-name", DISPLAY_NAME, "--bundle-id", "org.macnativegames.totk"],
+                    work, "Xcode scratch, app resource and compiled seed copies", budget,
+                    cwd=tree, env=build_environment(work, port), log=work / "logs" / "public-link.log")
+    except subprocess.CalledProcessError:
+        report_link_failure(work / "logs")
+        raise
 
     apply_iphone_original_graphics_package(output / "TOTK.app")
 
