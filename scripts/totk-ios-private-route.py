@@ -21,7 +21,7 @@ import zipfile
 from urllib.parse import urlencode, urlsplit
 
 PIN = "895a024da76ed337fbc6799fb56478c24c90ee08"
-NATIVE_PORT_PATCH_SHA256 = "159fd13726a216506cf61419190499b484f8c9eee2de2084079735d317aca281"
+NATIVE_PORT_PATCH_SHA256 = "55c83dd55922da2ca52a8d518f112a517a93d3949397590df9a446e9c658bb6b"
 OWNER = "ajellia81-cmd"
 INPUT = f"{OWNER}/totk-ios-private-inputs"
 OUTPUT = f"{OWNER}/totk-ios-private-build"
