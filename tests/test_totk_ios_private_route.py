@@ -248,6 +248,17 @@ class PrivateRouteTest(unittest.TestCase):
                 dst.addfile(entry, io.BytesIO(payload))
         return manifest, provenance, archive, compiled
 
+    def test_metal_provenance_ignores_only_compiler_mount_path(self):
+        old = {"metal_version": "Apple Metal v1\nTarget: air64\nInstalledDir: /old",
+               "metal_tool_sha256": "a", "sdk_build": "sdk1"}
+        new = {**old, "metal_version": old["metal_version"].replace("/old", "/new")}
+        self.assertEqual(route.comparable_metal_provenance(old), route.comparable_metal_provenance(new))
+        for field, value in (("metal_tool_sha256", "b"), ("sdk_build", "sdk2"),
+                             ("metal_version", "Apple Metal v2\nTarget: air64")):
+            with self.subTest(field=field):
+                self.assertNotEqual(route.comparable_metal_provenance(old),
+                                    route.comparable_metal_provenance({**new, field: value}))
+
     def test_compatible_metal_archive_skips_the_compiler(self):
         _, provenance, archive, compiled = self.metal_archive_fixture()
         with patch.object(route, "metal_provenance", return_value=provenance), \

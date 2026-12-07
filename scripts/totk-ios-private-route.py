@@ -21,7 +21,7 @@ import zipfile
 from urllib.parse import urlencode, urlsplit
 
 PIN = "895a024da76ed337fbc6799fb56478c24c90ee08"
-NATIVE_PORT_PATCH_SHA256 = "64cc8811ced91e0a2a5be845febd7335ae7f4f727ca9b85b08d10e4e740a1cb3"
+NATIVE_PORT_PATCH_SHA256 = "159fd13726a216506cf61419190499b484f8c9eee2de2084079735d317aca281"
 OWNER = "ajellia81-cmd"
 INPUT = f"{OWNER}/totk-ios-private-inputs"
 OUTPUT = f"{OWNER}/totk-ios-private-build"
@@ -611,6 +611,17 @@ def metal_provenance(work, compiler, env):
     }
 
 
+def comparable_metal_provenance(record):
+    # The same Metal cryptex can mount at a different path on each VM.
+    # Compare its version and both executable hashes, alongside SDK and recipe.
+    version = record.get("metal_version")
+    if not isinstance(version, str):
+        return record
+    return {**record, "metal_version": "\n".join(
+        line for line in version.splitlines() if not line.startswith("InstalledDir: ")
+    )}
+
+
 def restore_metal_archive(work, archive, root, source_manifest, provenance):
     """Extract only the expected metallibs from the verified private delivery archive."""
     source_record = json.loads(source_manifest.read_text(encoding="utf-8"))
@@ -648,7 +659,7 @@ def restore_metal_archive(work, archive, root, source_manifest, provenance):
         return "archive has no verified compiler provenance"
     cached = json.loads(records[METAL_PROVENANCE])
     require(isinstance(cached, dict), "invalid private Metal provenance")
-    if cached != provenance:
+    if comparable_metal_provenance(cached) != comparable_metal_provenance(provenance):
         if cached.get("prepared_sha256") != provenance["prepared_sha256"]:
             return "prepared input changed"
         return "Metal compiler, SDK or compile recipe changed"
