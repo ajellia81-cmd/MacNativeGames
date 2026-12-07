@@ -1,5 +1,5 @@
 diff --git a/games/totk/ios/Sources/main.m b/games/totk/ios/Sources/main.m
-index d2bfecb7..49351c2e 100644
+index d2bfecb7..9a86facf 100644
 --- a/games/totk/ios/Sources/main.m
 +++ b/games/totk/ios/Sources/main.m
 @@ -5,6 +5,8 @@
@@ -112,13 +112,23 @@ index d2bfecb7..49351c2e 100644
  static char *host_argv[3];
  static BOOL outputResolutionFromEnvironment;
  static NSString *g_no_game_data;   // set when there is no RomFS image to play from (didFinishLaunching)
-@@ -263,6 +359,14 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
+@@ -261,8 +357,24 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
+ - (void)safeAreaInsetsDidChange { [super safeAreaInsetsDidChange]; runtime_ios_sync_safe_area(self); }   // the HUD boxes keep out of the notch
+ @end
  
++#if defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++@interface TOTKPortMenu : UIViewController
++@property(nonatomic,copy) void (^finish)(BOOL share);
++@end
++
++
++#endif
++
  @interface TOTKGameController : UIViewController <UIDocumentPickerDelegate>
  @property(nonatomic,strong) TOTKMetalView *gameView;
 +#if defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
 +@property(nonatomic,weak) TOTKTouchPad *gamePad;
-+@property(nonatomic,weak) UIAlertController *portMenu;
++@property(nonatomic,weak) TOTKPortMenu *portMenu;
 +- (void)releasePortTouches;
 +- (void)openPortMenu;
 +- (void)bindPortGuide:(GCController *)controller;
@@ -127,7 +137,7 @@ index d2bfecb7..49351c2e 100644
  @property(nonatomic,copy) void (^afterCloudPick)(void);   // the rest of the start, when the picker was opened before it
  - (void)pickCloudFolderThen:(void (^)(void))then;
  @end
-@@ -281,7 +385,119 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
+@@ -281,7 +393,95 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
      [self.view addSubview:self.gameView];
      runtime_ios_attach_layer((CAMetalLayer *)self.gameView.layer, self.gameView);
      TOTKTouchPad *pad=[[TOTKTouchPad alloc] initWithFrame:self.view.bounds];pad.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;[self.view addSubview:pad];
@@ -165,55 +175,36 @@ index d2bfecb7..49351c2e 100644
 +            if (!host || !runtime_front_focus()) return;
 +            totk_ios_diag("guide pressed=1");
 +            if (host.portMenu) {
-+                [host.portMenu dismissViewControllerAnimated:YES completion:^{ runtime_gamepad_text_capture(0); }];
++                if (host.portMenu.finish) host.portMenu.finish(NO);
 +            } else {
 +                [host openPortMenu];
 +            }
 +        });
 +    };
 +    totk_ios_diag("guide available=1");
-+}
+ }
 +
 +- (void)openPortMenu {
 +    if (!self.view.window || self.presentedViewController || !runtime_front_focus()) return;
 +    [self releasePortTouches];
 +    runtime_gamepad_text_capture(1);
 +    totk_ios_diag("menu opened");
-+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:menu_label(@"리컴프 메뉴", @"Recomp menu")
-+                                                                  message:nil preferredStyle:UIAlertControllerStyleAlert];
++    TOTKPortMenu *menu = [TOTKPortMenu new];
++    menu.modalPresentationStyle = UIModalPresentationOverFullScreen;
 +    self.portMenu = menu;
-+    BOOL statusLine = fps_overlay_enabled();
-+    [menu addAction:[UIAlertAction actionWithTitle:statusLine ? menu_label(@"우측 상단 표시 끄기", @"Hide status line")
-+                                                             : menu_label(@"우측 상단 표시 켜기", @"Show status line")
-+                                            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-+        (void)action;
-+        fps_overlay_set_enabled(!statusLine);
-+        [NSUserDefaults.standardUserDefaults setBool:!statusLine forKey:@"TOTK_FPS_OVERLAY"];
-+        runtime_gamepad_text_capture(0);
-+    }]];
-+    BOOL recording = totk_ios_diag_active();
-+    [menu addAction:[UIAlertAction actionWithTitle:recording ? menu_label(@"진단 기록 끄기", @"Stop diagnostic logging")
-+                                                            : menu_label(@"진단 기록 켜기", @"Start diagnostic logging")
-+                                            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-+        (void)action;
-+        if (recording) totk_ios_diag("recording stopped");
-+        diagnostic_set_recording(!recording);
-+        if (!recording) {
-+            totk_ios_diag("recording started configured_fps=%d", runtime_phone_fps());
-+            for (GCController *controller in GCController.controllers)
-+                totk_ios_diag("guide available=%d", controller.extendedGamepad.buttonHome != nil);
-+        }
-+        runtime_gamepad_text_capture(0);
-+    }]];
-+    [menu addAction:[UIAlertAction actionWithTitle:menu_label(@"진단 로그 공유", @"Share diagnostic log")
-+                                            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-+        (void)action;
-+        [self sharePortDiagnostics];
-+    }]];
-+    [menu addAction:[UIAlertAction actionWithTitle:menu_label(@"닫기", @"Close") style:UIAlertActionStyleCancel
-+                                           handler:^(UIAlertAction *action) { (void)action; runtime_gamepad_text_capture(0); }]];
-+    [self presentViewController:menu animated:YES completion:nil];
- }
++    __weak TOTKGameController *host = self;
++    __weak TOTKPortMenu *weakMenu = menu;
++    menu.finish = ^(BOOL share) {
++        TOTKPortMenu *current = weakMenu;
++        if (!current || current.isBeingDismissed) return;
++        current.finish = nil;
++        [current dismissViewControllerAnimated:NO completion:^{
++            if (share && host) [host sharePortDiagnostics];
++            else runtime_gamepad_text_capture(0);
++        }];
++    };
++    [self presentViewController:menu animated:NO completion:nil];
++}
 +
 +- (void)sharePortDiagnostics {
 +    NSURL *url = diagnostic_export();
@@ -235,19 +226,165 @@ index d2bfecb7..49351c2e 100644
 +                                                handler:^(UIAlertAction *action) { (void)action; runtime_gamepad_text_capture(0); }]];
 +        sheet = notice;
 +    }
-+    id<UIViewControllerTransitionCoordinator> transition = self.presentedViewController.transitionCoordinator ?: self.transitionCoordinator;
-+    if (![transition animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
-+        (void)context; [self presentViewController:sheet animated:YES completion:nil];
-+    }]) {
-+        dispatch_async(dispatch_get_main_queue(), ^{ [self presentViewController:sheet animated:YES completion:nil]; });
-+    }
++    [self presentViewController:sheet animated:YES completion:nil];
 +}
 +#endif
 +
  - (void)viewDidAppear:(BOOL)animated {
      [super viewDidAppear:animated];
      static BOOL started; if (started) return; started = YES;
-@@ -519,6 +735,27 @@ static void contrib_settings_sync(NSString *contrib) {
+@@ -453,6 +653,7 @@ static void contrib_settings_sync(NSString *contrib) {
+     };
+     /* A run started by a script skips the start screen, which would wait for a tap: devicectl ... --environment-variables
+        '{"TOTK_START_SCREEN":"0"}'. The Settings app's choices apply as they are (after PR #1174). */
++    if (totk_iphone_original_graphics()) { start(); return; }
+     const char *screen = getenv("TOTK_START_SCREEN");
+     if (screen && !strcmp(screen, "0")) start();
+     else [self.view addSubview:[[TOTKStartView alloc] initWithFrame:self.view.bounds onStart:start]];
+@@ -501,6 +702,142 @@ static void contrib_settings_sync(NSString *contrib) {
+ - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+ @end
+ 
++#if defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++@implementation TOTKPortMenu {
++    UISegmentedControl *_fps;
++    UISwitch *_status, *_record;
++    NSArray<UIControl *> *_controls;
++    NSTimer *_controllerPoll;
++    NSInteger _selection;
++    NSUInteger _previousButtons;
++}
++
++- (void)viewDidLoad {
++    [super viewDidLoad];
++    self.view.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
++    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
++    UILabel *title = [UILabel new];
++    title.text = menu_label(@"리컴프 메뉴", @"Recomp menu");
++    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
++    _fps = [[UISegmentedControl alloc] initWithItems:@[@"30 fps", @"60 fps"]];
++    _fps.selectedSegmentIndex = runtime_phone_fps() == 30 ? 0 : 1;
++    [_fps addTarget:self action:@selector(frameRateChanged) forControlEvents:UIControlEventValueChanged];
++    _status = [UISwitch new];
++    _status.on = fps_overlay_enabled();
++    [_status addTarget:self action:@selector(statusChanged) forControlEvents:UIControlEventValueChanged];
++    _record = [UISwitch new];
++    _record.on = totk_ios_diag_active();
++    [_record addTarget:self action:@selector(recordingChanged) forControlEvents:UIControlEventValueChanged];
++    UIButton *share = [UIButton buttonWithType:UIButtonTypeSystem];
++    [share setTitle:menu_label(@"진단 로그 공유", @"Share diagnostic log") forState:UIControlStateNormal];
++    [share addTarget:self action:@selector(shareLog) forControlEvents:UIControlEventTouchUpInside];
++    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
++    [close setTitle:menu_label(@"닫기", @"Close") forState:UIControlStateNormal];
++    [close addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside];
++    _controls = @[_fps, _status, _record, share, close];
++    UIStackView *panel = [[UIStackView alloc] initWithArrangedSubviews:@[
++        title, [self row:menu_label(@"프레임 레이트", @"Frame rate") control:_fps],
++        [self row:menu_label(@"우측 상단 표시", @"Top-right overlay") control:_status],
++        [self row:menu_label(@"진단 기록", @"Diagnostic recording") control:_record], share, close]];
++    panel.axis = UILayoutConstraintAxisVertical;
++    panel.spacing = 8;
++    panel.layoutMargins = UIEdgeInsetsMake(12, 20, 12, 20);
++    panel.layoutMarginsRelativeArrangement = YES;
++    panel.backgroundColor = UIColor.secondarySystemBackgroundColor;
++    panel.layer.cornerRadius = 16;
++    panel.translatesAutoresizingMaskIntoConstraints = NO;
++    [self.view addSubview:panel];
++    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
++    [NSLayoutConstraint activateConstraints:@[
++        [panel.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
++        [panel.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
++        [panel.widthAnchor constraintEqualToConstant:340],
++        [panel.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-16]]];
++    _selection = 0;
++}
++
++- (UIView *)row:(NSString *)label control:(UIControl *)control {
++    UILabel *text = [UILabel new];
++    text.text = label;
++    control.accessibilityLabel = label;
++    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[text, control]];
++    row.spacing = 16;
++    row.alignment = UIStackViewAlignmentCenter;
++    return row;
++}
++
++- (void)viewDidAppear:(BOOL)animated {
++    [super viewDidAppear:animated];
++    _previousButtons = NSUIntegerMax;
++    __weak TOTKPortMenu *weakSelf = self;
++    _controllerPoll = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30.0 repeats:YES block:^(NSTimer *timer) {
++        (void)timer; [weakSelf pollController];
++    }];
++}
++
++- (void)viewWillDisappear:(BOOL)animated {
++    [_controllerPoll invalidate];
++    _controllerPoll = nil;
++    [super viewWillDisappear:animated];
++}
++
++- (void)pollController {
++    GCExtendedGamepad *pad = GCController.current.extendedGamepad ?: GCController.controllers.firstObject.extendedGamepad;
++    for (NSUInteger i = 0; i < _controls.count; i++) {
++        int focused = pad && i == (NSUInteger)_selection;
++        _controls[i].layer.borderWidth = focused ? 2 : 0;
++        _controls[i].layer.borderColor = UIColor.systemTealColor.CGColor;
++        _controls[i].layer.cornerRadius = 8;
++    }
++    if (!pad || !runtime_front_focus()) { _previousButtons = NSUIntegerMax; return; }
++    enum { Up=1, Down=2, Left=4, Right=8, Confirm=16, Back=32 };
++    NSUInteger buttons = (pad.dpad.up.pressed ? Up : 0) | (pad.dpad.down.pressed ? Down : 0)
++        | (pad.dpad.left.pressed ? Left : 0) | (pad.dpad.right.pressed ? Right : 0)
++        | (pad.buttonA.pressed ? Confirm : 0) | (pad.buttonB.pressed ? Back : 0);
++    NSUInteger pressed = buttons & ~_previousButtons;
++    _previousButtons = buttons;
++    if (pressed & Back) { [self closeMenu]; return; }
++    if (pressed & Up) { _selection = MAX(0, _selection - 1); return; }
++    if (pressed & Down) { _selection = MIN((NSInteger)_controls.count - 1, _selection + 1); return; }
++    UIControl *control = _controls[_selection];
++    if (control == _fps && (pressed & (Left | Right | Confirm))) {
++        _fps.selectedSegmentIndex = (pressed & Left) ? 0 : (pressed & Right) ? 1 : 1 - _fps.selectedSegmentIndex;
++        [self frameRateChanged];
++    } else if (pressed & Confirm) {
++        if ([control isKindOfClass:UISwitch.class]) {
++            UISwitch *toggle = (UISwitch *)control;
++            [toggle setOn:!toggle.on animated:YES];
++            [toggle sendActionsForControlEvents:UIControlEventValueChanged];
++        } else if ([control isKindOfClass:UIButton.class]) {
++            [control sendActionsForControlEvents:UIControlEventTouchUpInside];
++        }
++    }
++}
++
++- (void)frameRateChanged {
++    int fps = _fps.selectedSegmentIndex == 0 ? 30 : 60;
++    [NSUserDefaults.standardUserDefaults setObject:fps == 30 ? @"30" : @"60" forKey:@"TOTK_PHONE_FPS"];
++    runtime_phone_fps_set(fps);
++    totk_ios_diag("menu configured_fps=%d", fps);
++}
++- (void)statusChanged {
++    fps_overlay_set_enabled(_status.on);
++    [NSUserDefaults.standardUserDefaults setBool:_status.on forKey:@"TOTK_FPS_OVERLAY"];
++}
++- (void)recordingChanged {
++    if (!_record.on) totk_ios_diag("recording stopped");
++    diagnostic_set_recording(_record.on);
++    if (_record.on) {
++        totk_ios_diag("recording started configured_fps=%d", runtime_phone_fps());
++        for (GCController *controller in GCController.controllers)
++            totk_ios_diag("guide available=%d", controller.extendedGamepad.buttonHome != nil);
++    }
++}
++- (void)shareLog { if (self.finish) self.finish(YES); }
++- (void)closeMenu { if (self.finish) self.finish(NO); }
++@end
++#endif
++
+ /* iOS 27 ends apps linked against its SDK that keep the window in the app delegate (UIKit traps in
+    _UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption at launch), so the window belongs to a window scene. */
+ @interface TOTKSceneDelegate : UIResponder <UIWindowSceneDelegate> @property(nonatomic,strong) UIWindow *window; @end
+@@ -519,6 +856,27 @@ static void contrib_settings_sync(NSString *contrib) {
      }];
  #endif
  }
@@ -268,14 +405,14 @@ index d2bfecb7..49351c2e 100644
 +- (void)sceneDidBecomeActive:(UIScene *)scene {
 +    (void)scene;
 +    audio_foreground_changed(YES);
-+    runtime_gamepad_text_capture(0);
++    runtime_gamepad_text_capture(self.window.rootViewController.presentedViewController != nil);
 +    runtime_ios_set_active(1);
 +}
 +#endif
  /* The Home Screen menu while the app is already open. */
  - (void)windowScene:(UIWindowScene *)scene performActionForShortcutItem:(UIApplicationShortcutItem *)item completionHandler:(void (^)(BOOL))done {
      (void)scene;
-@@ -533,6 +770,63 @@ static void contrib_settings_sync(NSString *contrib) {
+@@ -533,6 +891,63 @@ static void contrib_settings_sync(NSString *contrib) {
     stayed silent. When an interruption ends the session is made active again and the output started
     (runtime_audio_output_restart); a reset rebuilds the output. Becoming active does the same, for an interruption
     whose "ended" never came. Becoming active also turns the idle timer off again. */
@@ -339,7 +476,7 @@ index d2bfecb7..49351c2e 100644
  static BOOL g_audio_interrupted;
  static void audio_resume(int recreate, const char *why) {
      NSError *err = nil;
-@@ -555,6 +849,8 @@ static void audio_observe(void) {
+@@ -555,6 +970,8 @@ static void audio_observe(void) {
      }];
  }
  
@@ -348,7 +485,7 @@ index d2bfecb7..49351c2e 100644
  #if !TARGET_OS_VISION && defined(GAME_NS2)
  /* apply_settings runs before the window scene exists, so there is no scene screen to ask yet. */
  static NSDictionary *pref_row(NSDictionary *root, NSString *key) {
-@@ -563,11 +859,12 @@ static NSDictionary *pref_row(NSDictionary *root, NSString *key) {
+@@ -563,11 +980,12 @@ static NSDictionary *pref_row(NSDictionary *root, NSString *key) {
      return nil;
  }
  #endif
@@ -363,7 +500,7 @@ index d2bfecb7..49351c2e 100644
  /* overwrite: the custom layer owns its keys (1); the presets keep a devicectl value in place (0) and never clear. */
  static void apply_frame_env(const totk_frame_env *e, int overwrite) {
      if (e->present_hz) setenv("DM_PRESENT_HZ", e->present_hz, overwrite);
-@@ -601,6 +898,31 @@ static void apply_display_settings(void) {
+@@ -601,6 +1019,26 @@ static void apply_display_settings(void) {
      }
  #endif
  #ifndef GAME_NS2
@@ -379,13 +516,8 @@ index d2bfecb7..49351c2e 100644
 +        setenv("TOTK_MFX_OUTPUT", "0", 1);
 +        setenv("TOTK_TAA", "0", 1);
 +        unsetenv("TOTK_ASPECT");
-+        if (fps == 30) {
-+            setenv("TOTK_PHONE_FPS", "30", 1);
-+            unsetenv("DM_PRESENT_HZ");
-+        } else {
-+            unsetenv("TOTK_PHONE_FPS");
-+            setenv("DM_PRESENT_HZ", "60", 1);
-+        }
++        // Use the same display clock for live 30/60 changes; the runtime hold changes by one display tick.
++        setenv("DM_PRESENT_HZ", "60", 1);
 +        runtime_phone_fps_set(fps);
 +        CGSize pixels = UIScreen.mainScreen.nativeBounds.size;
 +        fprintf(stderr, "[totk] iPhone docked graphics: native drawable %.0fx%.0f, native scene 2868x1320, %d fps target\n",
@@ -745,7 +877,7 @@ index dfee711f..3387434c 100644
  void *runtime_hle_wrap(void *fn);
  void runtime_hle_stack_set(uintptr_t top);
 diff --git a/games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c b/games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c
-index f7ea6c9f..e3109da0 100644
+index f7ea6c9f..eb7f97bc 100644
 --- a/games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c
 +++ b/games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c
 @@ -3151,6 +3151,10 @@ static int pace_follow_on(void) { static int on = -1; if (on < 0) { const char *
@@ -817,7 +949,7 @@ index f7ea6c9f..e3109da0 100644
          if (frame_rec()) {
              static pthread_t pth; static uint64_t pcpu, pproc;
              uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); pthread_t th = pthread_self();
-@@ -3872,6 +3920,33 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+@@ -3872,6 +3920,41 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
                hitch_info h = {r->t_s, r->fr, r->nv, g, r->make_ms, r->up_ms, r->up_mb, r->pso, r->lib, r->up, r->rup, r->ls || (f >= 9 && pv->f == f - 9 && pv->ls)};
                hitch_overlay_note(&h, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));   // the panel's clock (nvn_mtl.m shader_overlay_prepare)
            }
@@ -844,6 +976,14 @@ index f7ea6c9f..e3109da0 100644
 +                      IOS_DIAG("frame frame=%llu target_fps=%d game_ms=%.2f screen_ms=%.2f screen_fps=%.1f guest_ticks=%d effective_ticks=%d",
 +                               (unsigned long long)n, sample.target, sample.game_ms, display_ms,
 +                               display_ms > 0 ? 1000.0 / display_ms : 0, sample.guest_ticks, sample.effective_ticks);
++                      double enqueue, tick, scheduled, gpu_end;
++                      int merged;
++                      if (mtl_present_diag(sample.ticket, &enqueue, &tick, &scheduled, &gpu_end, &merged)) {
++                          IOS_DIAG("present frame=%llu enqueue_to_tick_ms=%.2f gpu_end_vs_target_ms=%.2f shown_vs_target_ms=%.2f merged=%d",
++                                   (unsigned long long)n, enqueue > 0 && tick > 0 ? (tick - enqueue) * 1e3 : NAN,
++                                   scheduled > 0 && gpu_end > 0 ? (gpu_end - scheduled) * 1e3 : NAN,
++                                   scheduled > 0 && shown > 0 ? (shown - scheduled) * 1e3 : NAN, merged);
++                      }
 +                  }
 +              }
 +          }
@@ -995,6 +1135,44 @@ index c2f4ae50..ddf3161c 100644
          cadence_note(tt, interp >= 0);
          front_frame_presented();
      }];
+diff --git a/games/totk/third_party/d2r_gfx/gfx/nvn/totk_shader_rt.m b/games/totk/third_party/d2r_gfx/gfx/nvn/totk_shader_rt.m
+index 53eb1a31..641a7835 100644
+--- a/games/totk/third_party/d2r_gfx/gfx/nvn/totk_shader_rt.m
++++ b/games/totk/third_party/d2r_gfx/gfx/nvn/totk_shader_rt.m
+@@ -40,9 +40,9 @@ __attribute__((used)) static const char g_test_shader_chain[] = "MNG_SHADER_CHAI
+ #include "totk_shader_contrib.h"
+ extern void runtime_boot_status(const char *,const char *) __attribute__((weak_import));
+ extern void runtime_boot_count(const char *,uint64_t,uint64_t) __attribute__((weak_import));
+-static void seed_progress(int pass, NSUInteger done, NSUInteger total) {   // the bar under "Checking the shader cache"
+-    if (runtime_boot_count) runtime_boot_count(pass ? TOTK_UI("导入随 App 准备的着色器","Importing the app's shaders")
+-                                                    : TOTK_UI("校验随 App 准备的着色器","Verifying the app's shaders"), done, total);
++static void seed_progress(int pass, NSUInteger done, NSUInteger total) {
++    if (pass && runtime_boot_count)
++        runtime_boot_count(TOTK_UI("导入随 App 准备的着色器","Importing the app's shaders"), done, total);
+ }
+ int totk_depth_near_minus_w(void);   // hle_nvn.c: 1 when the game selected NVN_DEPTH_MODE_NEAR_IS_MINUS_W
+ uint64_t dm_nvn_frame_count(void);
+@@ -168,7 +168,6 @@ NSString *totk_rt_dir(void) {
+         const char *seedMode = getenv("TOTK_SHADER_SEED");
+         if (!(seedMode && !strcmp(seedMode, "off"))) {
+             NSError *error = nil;
+-            if (runtime_boot_status) runtime_boot_status(TOTK_UI("检查着色器缓存","Checking the shader cache"),TOTK_UI("校验 App 附带的着色器，并按需导入本机缓存","Verifying the shaders bundled with the app and importing them into the local cache if needed"));
+             NSString *source = seed_dir();
+             totk_seed_progress = seed_progress;
+             NSDictionary *seed = totk_seed_import(source, g_dir, &error);
+@@ -212,11 +211,7 @@ NSString *totk_rt_dir(void) {
+                     g_seed_dir ? "（App 包已签名，原地读取，不校验也不复制）" : "");
+                 if ([seed[@"folder_skipped"] length]) LOG("[shader-seed] 缓存里已有文件（例如 %s），逐个导入", [seed[@"folder_skipped"] UTF8String]);
+                 if ([seed[@"clone_errno"] intValue]) LOG("[shader-seed] 【红】克隆失败（%s），改为复制文件", strerror([seed[@"clone_errno"] intValue]));
+-                if (runtime_boot_status) runtime_boot_status(TOTK_UI("着色器缓存已就绪","Shader cache ready"),imported
+-                    ? [NSString stringWithFormat:@(TOTK_UI("已导入 %llu 个预置文件，开始预热","Imported %llu prepared files; starting warm-up")),imported].UTF8String
+-                    : g_seed_dir ? TOTK_UI("直接读取 App 附带的着色器，无需导入；开始预热","Reading the shaders bundled with the app in place, nothing to import; starting warm-up")
+-                    : TOTK_UI("本机缓存已存在，无需重新导入；开始预热","Local cache already present, nothing to import; starting warm-up"));
+-            } else if (runtime_boot_status && ![seed[@"failed"] boolValue]) runtime_boot_status(TOTK_UI("着色器缓存已就绪","Shader cache ready"),TOTK_UI("没有内置着色器种子，继续初始化图形","No bundled shader seed; continuing graphics setup"));
++            }
+         }
+         { NSUInteger mapped = rt_list_put_on_seed();   // with the seed known, before the warm-up reads the list
+           if (mapped) LOG("[shader-cache] 本机收集清单：%lu 行换成 App 的变体（变体的依赖在旧缓存目录里，与 App 的相同），已写回",
 diff --git a/games/totk/third_party/d2r_gfx/gfx/nvn/totk_ui_squeeze.h b/games/totk/third_party/d2r_gfx/gfx/nvn/totk_ui_squeeze.h
 index cf6871df..5f9955bb 100644
 --- a/games/totk/third_party/d2r_gfx/gfx/nvn/totk_ui_squeeze.h
@@ -1186,6 +1364,20 @@ index ad912312..5cdddc49 100644
  int fps_overlay_value(void);
  /* The same for interpolated frames shown (n counts them); fps_overlay_gen_value() is that rate, or -1. */
  void fps_overlay_note_gen(uint64_t n, double now_s);
+diff --git a/shared/third_party/d2r_gfx/gfx/nvn/hud_panel.inc b/shared/third_party/d2r_gfx/gfx/nvn/hud_panel.inc
+index 8e03ce08..abe40cfb 100644
+--- a/shared/third_party/d2r_gfx/gfx/nvn/hud_panel.inc
++++ b/shared/third_party/d2r_gfx/gfx/nvn/hud_panel.inc
+@@ -97,6 +97,9 @@ static void hud_log_lines(uint64_t now) {
+     }
+ }
+ static int shader_overlay_prepare(int slot, MTLViewport vp, MTLViewport *ovp, float uv[8]) {
++#if TARGET_OS_IPHONE
++    if (!fps_overlay_enabled()) return 0;
++#endif
+     if (!fps_overlay_full_hud() || !shader_overlay_enabled() || slot < 0 || slot > 3 || !g_shd_tex[slot]) return 0;
+     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+     static uint8_t px[LOAD_OVERLAY_TEX_W * FPS_OVERLAY_TEX_H * 4];
 diff --git a/tests/test_aspect.c b/tests/test_aspect.c
 index 8b5a7005..6a3c7b6f 100644
 --- a/tests/test_aspect.c
