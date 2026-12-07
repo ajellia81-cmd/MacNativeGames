@@ -877,10 +877,18 @@ index dfee711f..3387434c 100644
  void *runtime_hle_wrap(void *fn);
  void runtime_hle_stack_set(uintptr_t top);
 diff --git a/games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c b/games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c
-index f7ea6c9f..eb7f97bc 100644
+index f7ea6c9f..d1a75ed5 100644
 --- a/games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c
 +++ b/games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c
-@@ -3151,6 +3151,10 @@ static int pace_follow_on(void) { static int on = -1; if (on < 0) { const char *
+@@ -51,6 +51,7 @@
+ #include <sys/resource.h>
+ #include <mach/thread_policy.h>
+ #include <assert.h>
++#include <math.h>
+ #include <stdatomic.h>
+ #include <mach-o/getsect.h>
+ #include <mach-o/ldsyms.h>
+@@ -3151,6 +3152,10 @@ static int pace_follow_on(void) { static int on = -1; if (on < 0) { const char *
  extern uint64_t g_t0_ns;   // 宿主进程起点（main.c；UIMSG 时间戳同基） | Host process start point (main.c; same base as the UIMSG timestamps)
  NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
      NVN_BLOCKING();
@@ -891,7 +899,7 @@ index f7ea6c9f..eb7f97bc 100644
      totk_tl(TL_ACQ_IN, 0, 0);
      win_t *o = (win_t *)w;
      *idx = o->active ? o->next++ % o->active : 0;
-@@ -3289,6 +3293,15 @@ __attribute__((weak)) int dm_thermal_now(void) { return -1; }   // 缺省（Mac
+@@ -3289,6 +3294,15 @@ __attribute__((weak)) int dm_thermal_now(void) { return -1; }   // 缺省（Mac
  #define LFN 16
  typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms; unsigned pso, lib, up, rup, draws, passes, views, variants, variants_pre, variants_bg, plain_draws; double variant_ms; int ls; } lf_rec;   // ls：这一帧出图时读取画面是否盖着 | ls: whether the loading screen was covering the picture when this frame was presented
  static lf_rec g_lf[LFN];
@@ -907,7 +915,7 @@ index f7ea6c9f..eb7f97bc 100644
  #include "fps_overlay.h"   // hitch_info: every long frame on the corner panel (the graphics unit tests link without it: weak)
  extern void hitch_overlay_note(const hitch_info *h, uint64_t now_ns) __attribute__((weak));
  __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[长帧] %s", what); }   // 缺省（图形单测）；宿主 diag.c 的强定义补上场景上下文并写 perf.txt | Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
-@@ -3781,6 +3794,41 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+@@ -3781,6 +3795,41 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
          // 慢帧归因（只在开 DM_NVN_TSV 时取）：本帧出图线程 CPU 时间（换线程记 −1）、进程全部线程 CPU、取图等待按帧累计、出图调用时刻（与 GPU / 上屏时刻同基：进程起点 ms）
          // Slow-frame attribution (taken only when DM_NVN_TSV is on): this frame's present-thread CPU time (−1 if the thread changed), CPU of all threads in the process, acquire wait accumulated per frame, present call time (same base as the GPU / on-screen present times: ms since process start)
          trow(f, "@wait_ms", g_acq_wait_ns / 1e6); trow(f, "@pq_wait_ms", g_pq_wait_ns / 1e6);
@@ -949,7 +957,7 @@ index f7ea6c9f..eb7f97bc 100644
          if (frame_rec()) {
              static pthread_t pth; static uint64_t pcpu, pproc;
              uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); pthread_t th = pthread_self();
-@@ -3872,6 +3920,41 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+@@ -3872,6 +3921,41 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
                hitch_info h = {r->t_s, r->fr, r->nv, g, r->make_ms, r->up_ms, r->up_mb, r->pso, r->lib, r->up, r->rup, r->ls || (f >= 9 && pv->f == f - 9 && pv->ls)};
                hitch_overlay_note(&h, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));   // the panel's clock (nvn_mtl.m shader_overlay_prepare)
            }
