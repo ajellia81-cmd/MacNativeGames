@@ -1,8 +1,8 @@
 diff --git a/games/totk/ios/Sources/main.m b/games/totk/ios/Sources/main.m
-index d2bfecb7..a7b922f6 100644
+index d2bfecb..4ae5405 100644
 --- a/games/totk/ios/Sources/main.m
 +++ b/games/totk/ios/Sources/main.m
-@@ -5,6 +5,8 @@
+@@ -5,8 +5,11 @@
  #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
  #include <TargetConditionals.h>
  #include <pthread.h>
@@ -10,8 +10,11 @@ index d2bfecb7..a7b922f6 100644
 +#include <stdatomic.h>
  #include <signal.h>
  #include <stdio.h>
++#include <time.h>
  #include <stdlib.h>
-@@ -27,6 +29,119 @@ int totk_host_main(int argc, char **argv);
+ #include <unistd.h>
+ #include <math.h>
+@@ -27,6 +30,138 @@ int totk_host_main(int argc, char **argv);
  void runtime_ios_attach_layer(CAMetalLayer *layer, UIView *host);
  void runtime_ios_sync_drawable(UIView *host);
  void runtime_ios_sync_safe_area(UIView *host);
@@ -29,11 +32,25 @@ index d2bfecb7..a7b922f6 100644
 +static _Atomic int diag_recording;
 +static char diag_lines[DIAG_LINES][DIAG_LINE_BYTES];
 +static unsigned diag_next, diag_count;
++static _Atomic uint64_t diag_revision;
++typedef struct {
++    uint64_t map_ns, archive_ns, plan_ns, resident_ns, fill_ns, pipelines;
++    int archive_valid, ready;
++} totk_boot_timing;
++static totk_boot_timing diag_boot;
++
++/* Saved in memory once so a recording started after boot can include it. */
++void totk_ios_diag_boot(uint64_t map, uint64_t archive, uint64_t plan, uint64_t resident,
++                        uint64_t fill, uint64_t pipelines, int archive_valid) {
++    pthread_mutex_lock(&diag_lock);
++    diag_boot = (totk_boot_timing){map, archive, plan, resident, fill, pipelines, archive_valid, 1};
++    pthread_mutex_unlock(&diag_lock);
++}
 +int totk_ios_diag_active(void) { return atomic_load_explicit(&diag_recording, memory_order_relaxed); }
 +void totk_ios_diag(const char *format, ...) {
 +    if (!totk_ios_diag_active()) return;
 +    char line[DIAG_LINE_BYTES];
-+    int offset = snprintf(line, sizeof line, "%.3f ", NSProcessInfo.processInfo.systemUptime);
++    int offset = snprintf(line, sizeof line, "%.3f ", clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9);
 +    va_list args;
 +    va_start(args, format);
 +    vsnprintf(line + offset, sizeof line - offset, format, args);
@@ -43,6 +60,7 @@ index d2bfecb7..a7b922f6 100644
 +        strlcpy(diag_lines[diag_next], line, DIAG_LINE_BYTES);
 +        diag_next = (diag_next + 1) % DIAG_LINES;
 +        if (diag_count < DIAG_LINES) diag_count++;
++        atomic_fetch_add_explicit(&diag_revision, 1, memory_order_relaxed);
 +    }
 +    pthread_mutex_unlock(&diag_lock);
 +}
@@ -52,13 +70,14 @@ index d2bfecb7..a7b922f6 100644
 +    return [caches URLByAppendingPathComponent:@"TOTK-diagnostics.log"];
 +}
 +
-+static NSData *diagnostic_snapshot(void) {
++static NSData *diagnostic_snapshot(uint64_t *revision) {
 +    /* Copy at most two contiguous spans under the render thread's lock.
 +       Formatting, allocation growth and file I/O happen after unlocking. */
 +    NSMutableData *snapshot = [NSMutableData dataWithLength:sizeof diag_lines];
 +    char (*lines)[DIAG_LINE_BYTES] = snapshot.mutableBytes;
 +    pthread_mutex_lock(&diag_lock);
 +    unsigned count = diag_count;
++    if (revision) *revision = atomic_load_explicit(&diag_revision, memory_order_relaxed);
 +    unsigned start = (diag_next + DIAG_LINES - count) % DIAG_LINES;
 +    unsigned first = MIN(count, DIAG_LINES - start);
 +    memcpy(lines, &diag_lines[start], first * sizeof *lines);
@@ -85,16 +104,19 @@ index d2bfecb7..a7b922f6 100644
 +    return queue;
 +}
 +static void diagnostic_checkpoint(void) {
-+    NSData *data = diagnostic_snapshot();
++    static uint64_t saved_revision;  /* diagnostic I/O queue */
++    if (atomic_load_explicit(&diag_revision, memory_order_relaxed) == saved_revision) return;
++    uint64_t revision;
++    NSData *data = diagnostic_snapshot(&revision);
 +    NSURL *url = diagnostic_checkpoint_url();
-+    if (data.length && url) [data writeToURL:url atomically:YES];
++    if (data.length && url && [data writeToURL:url atomically:YES]) saved_revision = revision;
 +}
 +static void diagnostic_set_recording(BOOL enabled) {
 +    atomic_store(&diag_recording, enabled);
 +    if (enabled) {
 +        diag_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, diagnostic_io_queue());
-+        dispatch_source_set_timer(diag_timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
-+                                  3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
++        dispatch_source_set_timer(diag_timer, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC),
++                                  12 * NSEC_PER_SEC, 2 * NSEC_PER_SEC);
 +        dispatch_source_set_event_handler(diag_timer, ^{ diagnostic_checkpoint(); });
 +        dispatch_resume(diag_timer);
 +    } else {
@@ -104,7 +126,7 @@ index d2bfecb7..a7b922f6 100644
 +    }
 +}
 +static NSURL *diagnostic_export(void) {
-+    NSData *data = diagnostic_snapshot();
++    NSData *data = diagnostic_snapshot(NULL);
 +    if (!data.length) {
 +        NSURL *checkpoint = diagnostic_checkpoint_url();
 +        if (checkpoint) data = [NSData dataWithContentsOfURL:checkpoint];
@@ -131,7 +153,7 @@ index d2bfecb7..a7b922f6 100644
  static char *host_argv[3];
  static BOOL outputResolutionFromEnvironment;
  static NSString *g_no_game_data;   // set when there is no RomFS image to play from (didFinishLaunching)
-@@ -261,8 +376,24 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
+@@ -261,8 +396,24 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
  - (void)safeAreaInsetsDidChange { [super safeAreaInsetsDidChange]; runtime_ios_sync_safe_area(self); }   // the HUD boxes keep out of the notch
  @end
  
@@ -156,7 +178,7 @@ index d2bfecb7..a7b922f6 100644
  @property(nonatomic,copy) void (^afterCloudPick)(void);   // the rest of the start, when the picker was opened before it
  - (void)pickCloudFolderThen:(void (^)(void))then;
  @end
-@@ -281,7 +412,106 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
+@@ -281,7 +432,106 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
      [self.view addSubview:self.gameView];
      runtime_ios_attach_layer((CAMetalLayer *)self.gameView.layer, self.gameView);
      TOTKTouchPad *pad=[[TOTKTouchPad alloc] initWithFrame:self.view.bounds];pad.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;[self.view addSubview:pad];
@@ -176,7 +198,7 @@ index d2bfecb7..a7b922f6 100644
 +
 +- (void)portControllerConnected:(NSNotification *)note {
 +    dispatch_async(dispatch_get_main_queue(), ^{ [self bindPortGuide:note.object]; });
-+}
+ }
 +
 +- (void)bindPortGuide:(GCController *)controller {
 +    GCControllerButtonInput *guide = controller.extendedGamepad.buttonHome;
@@ -223,7 +245,7 @@ index d2bfecb7..a7b922f6 100644
 +        }];
 +    };
 +    [self presentViewController:menu animated:NO completion:nil];
- }
++}
 +
 +- (void)sharePortDiagnostics:(NSURL *)url {
 +    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
@@ -263,7 +285,7 @@ index d2bfecb7..a7b922f6 100644
  - (void)viewDidAppear:(BOOL)animated {
      [super viewDidAppear:animated];
      static BOOL started; if (started) return; started = YES;
-@@ -289,6 +519,9 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
+@@ -289,6 +539,9 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
         one laid over it showed both texts on top of each other (2026-10-23). */
      BOOL zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];   // the same rule as the boot screen (totk_ui_lang.h)
      if (g_no_game_data) {
@@ -273,7 +295,7 @@ index d2bfecb7..a7b922f6 100644
          runtime_boot_status(zh ? "无法开始游戏" : "Cannot start the game", g_no_game_data.UTF8String);
          if (g_wait_for_data) [self waitForGameData];
          return;
-@@ -453,6 +686,7 @@ static void contrib_settings_sync(NSString *contrib) {
+@@ -453,6 +706,7 @@ static void contrib_settings_sync(NSString *contrib) {
      };
      /* A run started by a script skips the start screen, which would wait for a tap: devicectl ... --environment-variables
         '{"TOTK_START_SCREEN":"0"}'. The Settings app's choices apply as they are (after PR #1174). */
@@ -281,7 +303,7 @@ index d2bfecb7..a7b922f6 100644
      const char *screen = getenv("TOTK_START_SCREEN");
      if (screen && !strcmp(screen, "0")) start();
      else [self.view addSubview:[[TOTKStartView alloc] initWithFrame:self.view.bounds onStart:start]];
-@@ -463,6 +697,9 @@ static void contrib_settings_sync(NSString *contrib) {
+@@ -463,6 +717,9 @@ static void contrib_settings_sync(NSString *contrib) {
      if (g_seed_pack) {   // shaders installed as a pack: unpack once, on screen, then start (not on the main thread: a long launch is killed)
          static const char *stage_zh = "正在准备着色器（更新后只做一次）", *stage_en = "Preparing the shaders (once after an update)";
          const char *stage = zh ? stage_zh : stage_en;
@@ -291,7 +313,7 @@ index d2bfecb7..a7b922f6 100644
          runtime_boot_progress(stage, 0, 0);
          NSString *pack = g_seed_pack, *to = g_seed_unpack_to; g_seed_pack = nil;
          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-@@ -481,6 +718,9 @@ static void contrib_settings_sync(NSString *contrib) {
+@@ -481,6 +738,9 @@ static void contrib_settings_sync(NSString *contrib) {
      [self startGame];
  }
  - (void)startGame {
@@ -301,7 +323,7 @@ index d2bfecb7..a7b922f6 100644
      cloud_folder_apply();   // before the game thread: fs_host.c init reads TOTK_CLOUD_SAVE_FOLDER
      /* Playback category (PR #97): plays with the ring / silent switch off and routes to the speaker. Without an active
         session the game's CoreAudio output stays on a null sink on iOS 27 ("no device sink in use"); activating it in
-@@ -501,6 +741,172 @@ static void contrib_settings_sync(NSString *contrib) {
+@@ -501,6 +761,180 @@ static void contrib_settings_sync(NSString *contrib) {
  - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
  @end
  
@@ -457,6 +479,14 @@ index d2bfecb7..a7b922f6 100644
 +    diagnostic_set_recording(_record.on);
 +    if (_record.on) {
 +        totk_ios_diag("recording started configured_fps=%d", runtime_phone_fps());
++        pthread_mutex_lock(&diag_lock);
++        totk_boot_timing boot = diag_boot;
++        pthread_mutex_unlock(&diag_lock);
++        if (boot.ready)
++            totk_ios_diag("boot map_ms=%.1f archive_check_ms=%.1f warm_plan_ms=%.1f resident_wait_ms=%.1f archive_fill_ms=%.1f planned_pipelines=%llu archive_valid=%d",
++                          boot.map_ns / 1e6, boot.archive_ns / 1e6, boot.plan_ns / 1e6,
++                          boot.resident_ns / 1e6, boot.fill_ns / 1e6,
++                          (unsigned long long)boot.pipelines, boot.archive_valid);
 +        for (GCController *controller in GCController.controllers)
 +            totk_ios_diag("guide available=%d", controller.extendedGamepad.buttonHome != nil);
 +    }
@@ -474,7 +504,7 @@ index d2bfecb7..a7b922f6 100644
  /* iOS 27 ends apps linked against its SDK that keep the window in the app delegate (UIKit traps in
     _UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption at launch), so the window belongs to a window scene. */
  @interface TOTKSceneDelegate : UIResponder <UIWindowSceneDelegate> @property(nonatomic,strong) UIWindow *window; @end
-@@ -519,6 +925,27 @@ static void contrib_settings_sync(NSString *contrib) {
+@@ -519,6 +953,27 @@ static void contrib_settings_sync(NSString *contrib) {
      }];
  #endif
  }
@@ -502,7 +532,7 @@ index d2bfecb7..a7b922f6 100644
  /* The Home Screen menu while the app is already open. */
  - (void)windowScene:(UIWindowScene *)scene performActionForShortcutItem:(UIApplicationShortcutItem *)item completionHandler:(void (^)(BOOL))done {
      (void)scene;
-@@ -533,6 +960,63 @@ static void contrib_settings_sync(NSString *contrib) {
+@@ -533,6 +988,63 @@ static void contrib_settings_sync(NSString *contrib) {
     stayed silent. When an interruption ends the session is made active again and the output started
     (runtime_audio_output_restart); a reset rebuilds the output. Becoming active does the same, for an interruption
     whose "ended" never came. Becoming active also turns the idle timer off again. */
@@ -566,7 +596,7 @@ index d2bfecb7..a7b922f6 100644
  static BOOL g_audio_interrupted;
  static void audio_resume(int recreate, const char *why) {
      NSError *err = nil;
-@@ -555,6 +1039,8 @@ static void audio_observe(void) {
+@@ -555,6 +1067,8 @@ static void audio_observe(void) {
      }];
  }
  
@@ -575,7 +605,7 @@ index d2bfecb7..a7b922f6 100644
  #if !TARGET_OS_VISION && defined(GAME_NS2)
  /* apply_settings runs before the window scene exists, so there is no scene screen to ask yet. */
  static NSDictionary *pref_row(NSDictionary *root, NSString *key) {
-@@ -563,11 +1049,12 @@ static NSDictionary *pref_row(NSDictionary *root, NSString *key) {
+@@ -563,11 +1077,12 @@ static NSDictionary *pref_row(NSDictionary *root, NSString *key) {
      return nil;
  }
  #endif
@@ -590,7 +620,7 @@ index d2bfecb7..a7b922f6 100644
  /* overwrite: the custom layer owns its keys (1); the presets keep a devicectl value in place (0) and never clear. */
  static void apply_frame_env(const totk_frame_env *e, int overwrite) {
      if (e->present_hz) setenv("DM_PRESENT_HZ", e->present_hz, overwrite);
-@@ -601,6 +1088,26 @@ static void apply_display_settings(void) {
+@@ -601,6 +1116,26 @@ static void apply_display_settings(void) {
      }
  #endif
  #ifndef GAME_NS2
@@ -1046,7 +1076,7 @@ index dfee711f..3387434c 100644
  void *runtime_hle_wrap(void *fn);
  void runtime_hle_stack_set(uintptr_t top);
 diff --git a/games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c b/games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c
-index f7ea6c9f..6b7f4ca7 100644
+index f7ea6c9..66c6292 100644
 --- a/games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c
 +++ b/games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c
 @@ -51,6 +51,7 @@
@@ -1139,38 +1169,47 @@ index f7ea6c9f..6b7f4ca7 100644
          if (frame_rec()) {
              static pthread_t pth; static uint64_t pcpu, pproc;
              uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); pthread_t th = pthread_self();
-@@ -3872,6 +3934,39 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+@@ -3872,6 +3934,48 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
                hitch_info h = {r->t_s, r->fr, r->nv, g, r->make_ms, r->up_ms, r->up_mb, r->pso, r->lib, r->up, r->rup, r->ls || (f >= 9 && pv->f == f - 9 && pv->ls)};
                hitch_overlay_note(&h, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));   // the panel's clock (nvn_mtl.m shader_overlay_prepare)
            }
 +#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
 +          if (IOS_DIAG_ENABLED() && f > 10) {
 +              ios_frame_diag d = ios_frames[(f - 8) % LFN];
-+              double screen_ms = ios_display_interval(d.ticket, mtl_presented_time(d.ticket));
-+              double budget_ms = d.target ? 1000.0 / d.target : 16.67;
-+              static uint64_t last_report;
-+              int screen_hitch = screen_ms > budget_ms * 1.55;
-+              if (d.frame == f - 8 && (!last_report || f - last_report >= 24)
-+                  && ((lf && d.game_ms > budget_ms * 1.35) || (lg && g > budget_ms) || screen_hitch || screen_ms < 0)) {
-+                  last_report = f;
-+                  IOS_DIAG("hitch frame=%llu target_fps=%d cpu_ms=%.2f nvn_ms=%.2f acquire_wait_ms=%.2f queue_wait_ms=%.2f gpu_ms=%.2f shader_ms=%.2f library=%u pipelines=%u variants=%u upload_mb=%.2f upload_ms=%.2f loading_screen=%d guest_work_ms=%.2f thermal=%d",
-+                           (unsigned long long)d.frame, d.target, d.cpu_ms, r->nv, d.acquire_ms, d.queue_ms,
-+                           g, r->make_ms + r->variant_ms, r->lib, r->pso, r->variants, r->up_mb, r->up_ms, r->ls, d.guest_work_ms, dm_thermal_now());
-+                  for (uint64_t n = d.frame - 2; n <= d.frame + 2; ++n) {
-+                      ios_frame_diag sample = ios_frames[n % LFN];
-+                      if (sample.frame != n) continue;
-+                      double shown = mtl_presented_time(sample.ticket);
-+                      double display_ms = ios_display_interval(sample.ticket, shown);
-+                      IOS_DIAG("frame frame=%llu target_fps=%d game_ms=%.2f screen_ms=%.2f screen_fps=%.1f guest_ticks=%d effective_ticks=%d",
-+                               (unsigned long long)n, sample.target, sample.game_ms, display_ms,
-+                               display_ms > 0 ? 1000.0 / display_ms : 0, sample.guest_ticks, sample.effective_ticks);
-+                      double enqueue, tick, scheduled, gpu_end;
-+                      int merged;
-+                      if (mtl_present_diag(sample.ticket, &enqueue, &tick, &scheduled, &gpu_end, &merged)) {
-+                          IOS_DIAG("present frame=%llu enqueue_to_tick_ms=%.2f gpu_end_vs_target_ms=%.2f shown_vs_target_ms=%.2f merged=%d",
-+                                   (unsigned long long)n, enqueue > 0 && tick > 0 ? (tick - enqueue) * 1e3 : NAN,
-+                                   scheduled > 0 && gpu_end > 0 ? (gpu_end - scheduled) * 1e3 : NAN,
-+                                   scheduled > 0 && shown > 0 ? (shown - scheduled) * 1e3 : NAN, merged);
++              static uint64_t last_hitch_ns, last_load_ns;
++              if (d.frame == f - 8 && t0 - last_load_ns >= 2000000000ull
++                  && (d.target != 60 || g > 1000.0 / 60.0 || d.game_ms > 25.0)) {
++                  last_load_ns = t0;
++                  IOS_DIAG("load frame=%llu target_fps=%d game_ms=%.2f gpu_ms=%.2f nvn_ms=%.2f guest_work_ms=%.2f draws=%u passes=%u upload_mb=%.2f thermal=%d",
++                           (unsigned long long)d.frame, d.target, d.game_ms, g, r->nv, d.guest_work_ms,
++                           r->draws, r->passes, r->up_mb, dm_thermal_now());
++              }
++              if (d.frame == f - 8 && t0 - last_hitch_ns >= 750000000ull) {
++                  double screen_ms = ios_display_interval(d.ticket, mtl_presented_time(d.ticket));
++                  double budget_ms = d.target ? 1000.0 / d.target : 16.67;
++                  int hitch = (lf && d.game_ms > budget_ms * 1.35) || (lg && g > budget_ms)
++                              || screen_ms > budget_ms * 1.55 || screen_ms < 0;
++                  if (hitch) {
++                      last_hitch_ns = t0;
++                      IOS_DIAG("hitch frame=%llu target_fps=%d cpu_ms=%.2f nvn_ms=%.2f acquire_wait_ms=%.2f queue_wait_ms=%.2f gpu_ms=%.2f shader_ms=%.2f library=%u pipelines=%u variants=%u upload_mb=%.2f upload_ms=%.2f loading_screen=%d guest_work_ms=%.2f thermal=%d",
++                               (unsigned long long)d.frame, d.target, d.cpu_ms, r->nv, d.acquire_ms, d.queue_ms,
++                               g, r->make_ms + r->variant_ms, r->lib, r->pso, r->variants, r->up_mb, r->up_ms, r->ls, d.guest_work_ms, dm_thermal_now());
++                      for (uint64_t n = d.frame - 2; n <= d.frame + 2; ++n) {
++                          ios_frame_diag sample = ios_frames[n % LFN];
++                          if (sample.frame != n) continue;
++                          double shown = mtl_presented_time(sample.ticket);
++                          double display_ms = ios_display_interval(sample.ticket, shown);
++                          IOS_DIAG("frame frame=%llu target_fps=%d game_ms=%.2f screen_ms=%.2f screen_fps=%.1f guest_ticks=%d effective_ticks=%d",
++                                   (unsigned long long)n, sample.target, sample.game_ms, display_ms,
++                                   display_ms > 0 ? 1000.0 / display_ms : 0, sample.guest_ticks, sample.effective_ticks);
++                          double enqueue, tick, scheduled, gpu_end;
++                          int merged;
++                          if (mtl_present_diag(sample.ticket, &enqueue, &tick, &scheduled, &gpu_end, &merged)) {
++                              IOS_DIAG("present frame=%llu enqueue_to_tick_ms=%.2f gpu_end_vs_target_ms=%.2f shown_vs_target_ms=%.2f merged=%d",
++                                       (unsigned long long)n, enqueue > 0 && tick > 0 ? (tick - enqueue) * 1e3 : NAN,
++                                       scheduled > 0 && gpu_end > 0 ? (gpu_end - scheduled) * 1e3 : NAN,
++                                       scheduled > 0 && shown > 0 ? (shown - scheduled) * 1e3 : NAN, merged);
++                          }
 +                      }
 +                  }
 +              }
@@ -1181,19 +1220,21 @@ index f7ea6c9f..6b7f4ca7 100644
                         (unsigned long long)r->f, r->t_s, r->fr, r->nv, g, r->pso, r->lib, r->make_ms, r->up, r->rup, r->up_mb, r->up_ms);
 diff --git a/games/totk/third_party/d2r_gfx/gfx/nvn/ios_diagnostics.h b/games/totk/third_party/d2r_gfx/gfx/nvn/ios_diagnostics.h
 new file mode 100644
-index 00000000..6e07eda0
+index 0000000..02af003
 --- /dev/null
 +++ b/games/totk/third_party/d2r_gfx/gfx/nvn/ios_diagnostics.h
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,9 @@
 +#pragma once
 +#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++#include <stdint.h>
++extern void totk_ios_diag_boot(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, int) __attribute__((weak_import));
 +extern int totk_ios_diag_active(void) __attribute__((weak_import));
 +extern void totk_ios_diag(const char *, ...) __attribute__((weak_import, format(printf, 1, 2)));
 +#define IOS_DIAG_ENABLED() (totk_ios_diag_active && totk_ios_diag && totk_ios_diag_active())
 +#define IOS_DIAG(...) do { if (IOS_DIAG_ENABLED()) totk_ios_diag(__VA_ARGS__); } while (0)
 +#endif
 diff --git a/games/totk/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m b/games/totk/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m
-index c2f4ae50..02d1cdb9 100644
+index c2f4ae5..a86716e 100644
 --- a/games/totk/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m
 +++ b/games/totk/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m
 @@ -105,6 +105,7 @@ static _Atomic uint64_t g_taa_last;     // game frame of the last edge smoothing
@@ -1212,7 +1253,32 @@ index c2f4ae50..02d1cdb9 100644
  static inline void ka_stop_now(void);   // keep-alive spin kernel: leave now, game work is coming (below, keepalive_start)
  static void retire_idle_kick(void);
  static void q4_commit(id<MTL4CommandBuffer> cb, TotkCommitOptions *o) {
-@@ -8138,7 +8140,13 @@ static _Atomic uint64_t g_played_new;
+@@ -7751,8 +7753,14 @@ static NSString *exe_rel(const char *rel) {
+ }
+ // 着色器映射表（tools/shader_map.py 出）：运行时只用「Switch 控制段键 → 阶段」；着色器一律是 Switch 原版翻译（tools/dmsh_build.py 离线出 <键>_b.metallib + 反射）
+ // Shader mapping table (output of tools/shader_map.py): at runtime only 'Switch control section key → stage' is used; shaders are always translations of the Switch originals (tools/dmsh_build.py produces <key>_b.metallib + reflection offline)
++#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++static uint64_t g_ios_shader_map_ns;
++#endif
+ static void shmap_load(void) {
+     if (g_shmap) return;
++#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++    uint64_t map_start = bp_now();
++#endif
+     if (runtime_boot_status) runtime_boot_status(TOTK_UI("准备着色器缓存","Preparing the shader cache"),TOTK_UI("检查本机缓存并读取着色器清单","Checking the local cache and reading the shader lists"));
+     const char *e = getenv("DM_NVN_SHMAP");
+     NSString *path = e ? @(e) : exe_rel("shader-map.tsv");
+@@ -7787,6 +7795,9 @@ static void shmap_load(void) {
+     g_c1_bounded = c1_bounded_load([[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"c1_bounded.tsv"]);
+     g_pool_list = pool_list_load([[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"pool_sources.tsv"]);
+     MLOG("着色器路线 B（Switch 原版翻译）：映射表 %lu 条（%s），metallib 目录 %s", (unsigned long)g_shmap.count, path.UTF8String, g_msl_dir.UTF8String);
++#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++    g_ios_shader_map_ns = bp_now() - map_start;
++#endif
+     warm_start();
+ }
+ 
+@@ -8138,7 +8149,13 @@ static _Atomic uint64_t g_played_new;
  static void pso_played_record(const char *line) {
      if (warm_resident_mode() != WARM_RESIDENT_TITLE_KINDS || !warm_played_kind(line)) return;
      static dispatch_queue_t q; static dispatch_once_t once;
@@ -1227,7 +1293,7 @@ index c2f4ae50..02d1cdb9 100644
      size_t n = strlen(line); while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
      NSString *row = [[NSString alloc] initWithBytes:line length:n encoding:NSUTF8StringEncoding];
      if (!row) return;
-@@ -8164,8 +8172,16 @@ static void pso_played_record(const char *line) {
+@@ -8164,8 +8181,16 @@ static void pso_played_record(const char *line) {
     write (10-30 ms on the external drive). mtl_pipeline_archive_quit drains it when the window closes. */
  static dispatch_queue_t pso_user_queue(void) {
      static dispatch_queue_t q; static dispatch_once_t once;
@@ -1246,7 +1312,108 @@ index c2f4ae50..02d1cdb9 100644
      return q;
  }
  static void pso_user_record(const char *fmt, ...) {
-@@ -20277,6 +20293,70 @@ frz_plain:;
+@@ -12252,6 +12277,7 @@ static void warm_plan(NSArray<NSString *> *paths, NSArray<NSString *> *files, NS
+         NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+         for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
+             if (!line.length || [line hasPrefix:@"#"] || [rows containsObject:line]) continue;
++            if (g_warm_pipelines_only && [line hasPrefix:@"S\t"]) continue;
+             [rows addObject:line];
+             NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+             if ([c[0] isEqualToString:@"S"] && c.count >= 3 && [c[1] length]) {
+@@ -12911,15 +12937,29 @@ static void warm_start(void) {
+         NSString *prepared = [dir stringByAppendingPathComponent:@"shader-seed/pso_manifest.tsv"];
+         if (!(seedMode && !strcmp(seedMode, "off")) && [fm fileExistsAtPath:prepared]) [all addObject:prepared];
+         paths = all;
++#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++        /* The planning pass below reads these lists and reports the work it found. */
++        MLOG("[totk-boot] selected %lu pipeline manifests", (unsigned long)paths.count);
++#else
+         NSMutableString *desc = [NSMutableString string];
+         for (NSString *p in paths) { NSString *t = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+             [desc appendFormat:@"%@%@ %lu 行", desc.length ? @"，" : @"", p.lastPathComponent, (unsigned long)[t componentsSeparatedByString:@"\n"].count - 1]; }
+         MLOG("预热清单（自动着色器收集）：%s；另加翻译缓存里本版本游戏的着色器", desc.UTF8String);
++#endif
+     }
+     if (!g_warm_items) g_warm_items = [NSMutableArray array];
+-    g_warm_scope = totk_rt_shader_scope();
+-    NSArray<NSString *> *cached = totk_rt_list();
++#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++    uint64_t archive_start = bp_now();
++#endif
+     par_open_dir(g_dev);   // the pipeline archive: with files, the pipeline lists are made from them and the rest when drawn
++    const int pipelines_only = g_par_valid || (g_par_on && par_fill_light());
++#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++    uint64_t archive_ns = bp_now() - archive_start;
++    uint64_t plan_start = bp_now();
++    uint64_t fill_ns = 0;
++#endif
++    g_warm_scope = totk_rt_shader_scope();
++    NSArray<NSString *> *cached = pipelines_only ? @[] : totk_rt_list();
+     /* With a valid pipeline archive the resident lists are still warmed (title and local user on low-memory devices;
+        all lists with warm_shared). The rest are checked / filled without keeping their pipelines in memory. Skipped:
+        the shader libraries alone: every list's S rows (warm_plan; the seed's list is nearly all S rows: 20,368 on the
+@@ -12927,7 +12967,7 @@ static void warm_start(void) {
+        not by file: 8b6d26b kept the iPhone seed's list by its path, and a second start loaded all 20,368 libraries
+        again (12,266 after 7 minutes; the warm-up never ended).
+        Only the title list first (2026-10-20: 866 ms frames on entering the world when the lists were skipped too). */
+-    if (g_par_valid || (g_par_on && par_fill_light())) {
++    if (pipelines_only) {
+         NSArray<NSString *> *archive = nil;
+         const int mode = warm_resident_mode(), kinds = mode == WARM_RESIDENT_TITLE_KINDS;
+         paths = warm_resident_lists(paths, title, kinds ? nil : user, g_par_valid, warm_shared(), &archive);
+@@ -12955,7 +12995,6 @@ static void warm_start(void) {
+                  (unsigned long)rows.count, (unsigned long)archive.count, WARM_RESIDENT_NAME[mode]);
+         }
+         g_warm_pipelines_only = 1;
+-        cached = @[];
+         if (g_par_valid) {
+             g_shared_fill = archive;
+             if (archive && !kinds) MLOG("预热：标题和本机清单驻留，其余 %lu 份只填存档（TOTK_WARM_RESIDENT=all 全部驻留）", (unsigned long)archive.count);
+@@ -12976,6 +13015,9 @@ static void warm_start(void) {
+     NSMutableSet<NSString *> *planned_keys = [NSMutableSet set];
+     NSMutableSet<NSString *> *eligible = [NSMutableSet set];
+     warm_plan(paths,files,planned_keys,eligible,&total,&shader_total,&pipeline_total);
++#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++    uint64_t plan_ns = bp_now() - plan_start;
++#endif
+     if (runtime_warm_progress) runtime_warm_progress(0,total,0,shader_total,0,pipeline_total);
+     totk_sr_warmup(g_par_valid);   // TOTK_STATE_REPORTING: shaderWarmup, archive reused or rebuilt
+     g_warm_t0 = bp_now();
+@@ -13002,12 +13044,22 @@ static void warm_start(void) {
+     /* Every game waits before the title on the Mac too, archive complete or not (user 2026-11-11: "所有塞尔达 都是 预热玩 进标题！",
+        then "大金刚和 Pokopia 也是 所有游戏都是"). From 2026-10-29 ("桌面 王国 每次打开 都预热") a complete archive let the title
+        come at once and the warm-up go on behind the menu; Ocarina of Time (games/oot) dropped it the same day. */
++#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++    uint64_t resident_ns = bp_now() - g_warm_t0;
++#endif
+     if (before) {
+         uint64_t t1 = bp_now();
+         while (atomic_load(&g_warm_running)) usleep(5000);
+         warm_claim();
+         NSArray *fill = g_par_fill_lists ? g_par_fill_lists : g_shared_fill;
++#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++        resident_ns = bp_now() - g_warm_t0;
++        uint64_t fill_start = bp_now();
++#endif
+         if (fill) { dispatch_semaphore_t d = dispatch_semaphore_create(0); warm_fill_archive(fill, d); dispatch_semaphore_wait(d, DISPATCH_TIME_FOREVER); g_par_fill_lists = g_shared_fill = nil; }
++#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++        if (fill) fill_ns = bp_now() - fill_start;
++#endif
+         MLOG("预热和管线存档完成后才进标题：又等了 %.1f s，可用渲染管线 %llu / 计算管线 %llu", (bp_now() - t1) / 1e9, g_warm_claim_rps, g_warm_claim_cps);
+     } else if (g_par_fill_lists || g_shared_fill) warm_fill_archive(g_par_fill_lists ? g_par_fill_lists : g_shared_fill, nil);
+     if (g_warm_after_title) {   // this device's played list (memory saver), kept as the title list is, built behind the title
+@@ -13018,6 +13070,10 @@ static void warm_start(void) {
+         dispatch_async(q, ^{ warm_worker(after, @[], aok, akeys, at, as, ap); });
+         MLOG("预热：本机玩过的管线 %llu 条在标题之后在后台建（进世界前读档时等它做完）", (unsigned long long)ap);
+     }
++#if TARGET_OS_IPHONE && defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++    if (totk_ios_diag_boot)
++        totk_ios_diag_boot(g_ios_shader_map_ns, archive_ns, plan_ns, resident_ns, fill_ns, pipeline_total, g_par_valid);
++#endif
+     play_base_take();   // the box's "in play" counts start here
+     if (runtime_audio_hold) runtime_audio_hold(0);   // the game's sound, silent until here (audio_mixer.c)
+     if (runtime_warm_title) runtime_warm_title();   // and its picture: the start-up screen goes with the first frame (frontend.m)
+@@ -20277,6 +20333,70 @@ frz_plain:;
      totk_uw_wide_ui(pr, dw, di, tw, th, &ux, &uy, &edge, &world, &map_screen);
  #endif
      double vx = S.has_vp ? S.vp[0][0] : 0, vw = S.has_vp ? S.vp[0][2] : tw, vy = S.has_vp ? S.vp[0][1] + vo : vo, vh = S.has_vp ? S.vp[0][3] * vs : th * vs;
@@ -1317,7 +1484,7 @@ index c2f4ae50..02d1cdb9 100644
      double ax = edge == -1 ? vx : edge == 1 ? vx + vw : cx, kx = 1 / ux;   // across: x -> ax + (x - ax) * kx (the centre, or a side strip's own edge)
      if (ux != 1 && (edge == -2 || edge == 2)) {   // the outer side stays at the canvas edge, the inner side goes where the squeeze puts it
          double X0 = vx + (g_ui2d_box[0] + 1) / 2 * vw, X1 = vx + (g_ui2d_box[1] + 1) / 2 * vw;
-@@ -22991,6 +23071,13 @@ static int present_hold_flag(const char *name, int v) {
+@@ -22991,6 +23111,13 @@ static int present_hold_flag(const char *name, int v) {
      if (!strcmp(name,"present_late_copy_us")) { (void)late_n(); atomic_store(&g_late_copy_us, MAX(0, MIN(v, 100000))); MLOG("[flag] present_late_copy_us = %d: the late frames' copies into the drawable start that much later (diagnostic)", atomic_load(&g_late_copy_us)); return 1; }
      return 0;
  }
@@ -1331,7 +1498,7 @@ index c2f4ae50..02d1cdb9 100644
  static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t ticket, const int crop[4], __strong id<CAMetalDrawable> supplied, double target_ts, int interp) {
      if (g_present_stall_ns) { struct timespec ts = {0, (long)g_present_stall_ns}; nanosleep(&ts, NULL); }
      { int ln = late_n(); if (ln > 0 && interp < 0 && ticket % (uint64_t)ln == 0) late_sleep(atomic_load(&g_late_copy_us)); }   // DM_PRESENT_LATE (diagnostic): this copy late
-@@ -22999,7 +23086,14 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -22999,7 +23126,14 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
         well ("FPS 50+50"): the user found the plain displayed count misleading on the phone ("the number looks good, it
         feels slow"), so both are shown. */
      if (interp >= 0) { double now = CACurrentMediaTime(); fps_overlay_note_gen(++g_gen_shown, now); fps_board_note_gen(now); atomic_store(&g_mfxi_last, frame ? frame : 1); }
@@ -1347,7 +1514,7 @@ index c2f4ae50..02d1cdb9 100644
      if (g_use != USE_OFF && g_use != USE_DONE) use_tick();
      if (bootprof() && (g_present_n == 1 || g_present_n % 120 == 0)) {
          if (g_present_n == 1) g_bp_first_present = bp_now() - g_bp_t0;
-@@ -23407,6 +23501,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+@@ -23407,6 +23541,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
      [dr addPresentedHandler:^(id<MTLDrawable> d) {   // 真实呈现时刻（屏幕上真正换上这一帧的时间，CACurrentMediaTime 基准） | Actual presentation time (the time this frame is really put on screen, CACurrentMediaTime base)
          CFTimeInterval tt = d.presentedTime;
          if (interp < 0) g_pres[pn % PRING] = (pres_ent){pn, tt > 0 ? tt : -1};   // statistics per game frame; the interpolated one is not a game frame
@@ -1527,6 +1694,132 @@ index 2a67a48e..83e0e54a 100644
          else LOG("【红】output buffer of %zu bytes for a %d-byte frame", G.buf_capacity(buf), bytes);
      }
      pthread_mutex_unlock(&m->mu); return st;
+diff --git a/shared/runtime/threads.c b/shared/runtime/threads.c
+index 42cbfb9..e7b5284 100644
+--- a/shared/runtime/threads.c
++++ b/shared/runtime/threads.c
+@@ -205,6 +205,27 @@ static int64_t block_inner(thr_t *t, int kind, int64_t ns);
+ #define ALL_CORES ((1ull << NCORE) - 1)   /* 7 on the Switch, 0x3f on the Switch 2 */
+ static thr_t *g_core_owner[NCORE];
+ static thr_t *g_core_wait;
++static int g_core_wait_pending;  /* published under G; no waiter pointers read outside G */
++static void core_wait_publish(void) {
++    __atomic_store_n(&g_core_wait_pending, g_core_wait != NULL, __ATOMIC_RELAXED);
++}
++static int core_wait_pending(void) {
++    return __atomic_load_n(&g_core_wait_pending, __ATOMIC_RELAXED);
++}
++#if defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++/* Based on upstream f51cb91: an empty queue cannot hand the core over.
++   A waiter arriving after this check is handled by a subsequent yield. */
++static int yield_takes_lock(void) {
++    static int mode = -1;
++    int forced = __atomic_load_n(&mode, __ATOMIC_RELAXED);
++    if (forced < 0) {
++        const char *e = getenv("TOTK_YIELD_LOCK");
++        forced = e && !strcmp(e, "1");
++        __atomic_store_n(&mode, forced, __ATOMIC_RELAXED);
++    }
++    return forced || core_wait_pending();
++}
++#endif
+ static uint64_t g_core_wait_all_ns, g_core_wait_all_n;   // all guest threads' waits in core_take (holding G; dm_core_wait_stats)
+ static int g_cores_on = -1;
+ static int cores_enabled(void) { if (g_cores_on < 0) g_cores_on = getenv("TOTK_FREE_CORES") ? 0 : 1; return g_cores_on; }
+@@ -276,7 +297,7 @@ static int core_migrate(thr_t *w) {
+         for (int f = 0; f < NCORE; f++) {
+             if (f == c || g_core_owner[f] || !core_allowed(o, f)) continue;
+             o->cur_core = f; g_core_owner[f] = o;
+-            for (thr_t **p = &g_core_wait; *p; p = &(*p)->cnext) if (*p == w) { *p = w->cnext; break; }
++            for (thr_t **p = &g_core_wait; *p; p = &(*p)->cnext) if (*p == w) { *p = w->cnext; core_wait_publish(); break; }
+             w->cnext = NULL;
+ #ifdef GAME_BOTW
+             w->cqueued = 0;
+@@ -314,7 +335,7 @@ static void core_grant(int c) {   // holding G: give free core c to the best wai
+         if (core_allowed(*p, c) && (!b || (*p)->prio < b->prio || ((*p)->prio == b->prio && (*p)->cseq < b->cseq))) { b = *p; bp = p; }
+ #endif
+     if (!b) { for (thr_t *w = g_core_wait; w; w = w->cnext) if (core_migrate(w)) break; return; }   // no waiter may use c: perhaps an owner may
+-    *bp = b->cnext; b->cnext = NULL; b->cur_core = c; b->core_since = now_ns(); core_wait_complete(b, b->core_since); g_core_owner[c] = b; pthread_cond_signal(&b->cv);
++    *bp = b->cnext; core_wait_publish(); b->cnext = NULL; b->cur_core = c; b->core_since = now_ns(); core_wait_complete(b, b->core_since); g_core_owner[c] = b; pthread_cond_signal(&b->cv);
+ }
+ static void core_put(thr_t *t) {   // holding G
+     if (t->cur_core < 0) return;
+@@ -410,7 +431,7 @@ static int core_kick(thr_t *t) {   // holding G, t waiting: mark (and signal) th
+ }
+ static void core_unqueue(thr_t *t) {   // holding G: out of the core wait queue, if it is in it
+     if (!t->cqueued) return;
+-    for (thr_t **p = &g_core_wait; *p; p = &(*p)->cnext) if (*p == t) { *p = t->cnext; break; }
++    for (thr_t **p = &g_core_wait; *p; p = &(*p)->cnext) if (*p == t) { *p = t->cnext; core_wait_publish(); break; }
+     t->cnext = NULL; t->cqueued = 0;
+ }
+ /* A woken thread competes for a core from the moment it is woken, as in Horizon, where it is ready at once: Horizon
+@@ -425,7 +446,7 @@ static void wake_queue(thr_t *t) {
+     if (g_wake_queue_on < 0) { const char *e = getenv("TOTK_WAKE_QUEUE"); g_wake_queue_on = !(e && !strcmp(e, "0")); fprintf(stderr, "[threads] woken threads compete for a core at once: %s\n", g_wake_queue_on ? "on" : "off (TOTK_WAKE_QUEUE=0)"); }
+     if (!g_wake_queue_on || !cores_enabled() || t->cur_core >= 0 || t->cqueued || !t->started || t->exited) return;
+     for (int i = 0; i < NCORE; i++) if (core_allowed(t, i) && !g_core_owner[i]) return;   /* a free core: core_take takes it */
+-    t->cseq = ++g_wseq; t->cnext = g_core_wait; g_core_wait = t; t->cqueued = 1; t->cwait_ns = now_ns();
++    t->cseq = ++g_wseq; t->cnext = g_core_wait; g_core_wait = t; core_wait_publish(); t->cqueued = 1; t->cwait_ns = now_ns();
+     if (dm_wait_stats_enabled()) t->core_stats_since = t->cwait_ns;
+     core_kick(t);
+ }
+@@ -584,7 +605,7 @@ static void core_take(thr_t *t) {   // holding G; waits until a core in t's mask
+     if (w0 && !t->core_stats_since) t->core_stats_since = w0;
+ #ifdef GAME_BOTW
+     if (c >= 0) { core_unqueue(t); t->cur_core = c; t->core_since = now_ns(); core_wait_complete(t, t->core_since); g_core_owner[c] = t; return; }
+-    if (!t->cqueued) { t->cseq = ++g_wseq; t->cnext = g_core_wait; g_core_wait = t; t->cqueued = 1; t->cwait_ns = now_ns(); }
++    if (!t->cqueued) { t->cseq = ++g_wseq; t->cnext = g_core_wait; g_core_wait = t; core_wait_publish(); t->cqueued = 1; t->cwait_ns = now_ns(); }
+     if (core_migrate(t)) { t->cwait_ns = 0; return; }
+     int reported = 0, tlc = tl_on();
+     if (tlc) totk_tl(TLK_CW_IN, 0, 0);
+@@ -597,7 +618,7 @@ static void core_take(thr_t *t) {   // holding G; waits until a core in t's mask
+     if (tlc) totk_tl(TLK_CW_OUT, (uint64_t)t->cur_core, 0);
+ #else
+     if (c >= 0) { t->cur_core = c; t->core_since = now_ns(); g_core_owner[c] = t; return; }
+-    t->cseq = ++g_wseq; t->cnext = g_core_wait; g_core_wait = t;
++    t->cseq = ++g_wseq; t->cnext = g_core_wait; g_core_wait = t; core_wait_publish();
+     if (core_migrate(t)) return;
+     int reported = 0;
+     while (t->cur_core < 0) {   // the owners it beats are marked (and, with the asynchronous preemption, signalled again every millisecond)
+@@ -675,7 +696,7 @@ void runtime_spin_wait(unsigned module, uint64_t head) {
+     uint64_t now = now_ns(), key = head ^ ((uint64_t)module << 56);
+     if (key != sw_head || t->nsvc != sw_nsvc || now - sw_last > SPIN_GAP_NS) { sw_head = key; sw_t0 = now; sw_nsvc = t->nsvc; }
+     sw_last = now;
+-    if (now - sw_t0 < spin_handoff_ns() || !__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) return;   // a racy look: a waiter missed now is seen at the next pass
++    if (now - sw_t0 < spin_handoff_ns() || !core_wait_pending()) return;   // a racy look: a waiter missed now is seen at the next pass
+     atomic_fetch_add_explicit(&g_spin_handoffs, 1, memory_order_relaxed);
+     int away = runtime_core_away();
+     sched_yield();
+@@ -691,7 +712,7 @@ void runtime_core_checkpoint(void) {
+        change while it waits; so at every SVC a core owner also looks at the queue itself (core_should_yield: Horizon's
+        rule, see core_beats). */
+     if (t && !t->hle_slot) note_host_slot(t);   // once, at its first SVC (its slots are set by then): for core_kick
+-    if (!t || t->cur_core < 0 || (!t->preempt && !__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED))) return;
++    if (!t || t->cur_core < 0 || (!t->preempt && !core_wait_pending())) return;
+     pthread_mutex_lock(&G);
+     if (t->cur_core >= 0 && core_should_yield(t)) { core_put(t); core_take(t); }
+     else t->preempt = 0;
+@@ -1063,10 +1084,17 @@ int svc_thread(int num, uint64_t *regs) {
+             uint64_t y0 = now_ns();
+             if (me && me->nsvc != me->yrun_svc + 1) me->yrun_ns = y0;   // another SVC since the last yield: a new run
+             if (me) me->yrun_svc = me->nsvc;
+-            pthread_mutex_lock(&G);   // Horizon yield: hand the core to a waiting thread of equal or higher priority
+-            int give = 0; for (thr_t *w = g_core_wait; w && !give; w = w->cnext) give = me->cur_core >= 0 && core_allowed(w, me->cur_core) && w->prio <= me->prio;
+-            if (give) { core_put(me); core_take(me); }
+-            pthread_mutex_unlock(&G);
++            int give = 0;
++#if defined(TOTK_GAME_V143) && !defined(GAME_BOTW)
++            if (me && yield_takes_lock())
++#endif
++            {
++                pthread_mutex_lock(&G);   // Horizon yield: hand the core to an eligible waiter
++                for (thr_t *w = g_core_wait; me && w && !give; w = w->cnext)
++                    give = me->cur_core >= 0 && core_allowed(w, me->cur_core) && w->prio <= me->prio;
++                if (give) { core_put(me); core_take(me); }
++                pthread_mutex_unlock(&G);
++            }
+             uint64_t backoff = !give && me ? yield_backoff_ns(y0 - me->yrun_ns) : 0;
+             if (backoff) {   // a long poll: sleep with the core given up, as SleepThread(ns) does
+                 pthread_mutex_lock(&G); core_put(me); pthread_mutex_unlock(&G);
 diff --git a/shared/third_party/d2r_gfx/gfx/nvn/fps_overlay.c b/shared/third_party/d2r_gfx/gfx/nvn/fps_overlay.c
 index b21ff12e..951fb6b3 100644
 --- a/shared/third_party/d2r_gfx/gfx/nvn/fps_overlay.c
